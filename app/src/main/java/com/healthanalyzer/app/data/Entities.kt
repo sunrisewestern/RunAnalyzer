@@ -68,6 +68,9 @@ data class RunEntity(
     val stiffnessKnM: Float? = null,
     /** Estimated sweat loss, ml. */
     val sweatLossMl: Float? = null,
+    // ---- Added in schema v5 ---- //
+    /** Chest strap whose heart rate replaced the watch's, e.g. "Polar H10"; null = the run's own. */
+    val heartRateSource: String? = null,
 ) {
     val sourceOrDefault: String get() = source ?: SOURCE_SAMSUNG
 }

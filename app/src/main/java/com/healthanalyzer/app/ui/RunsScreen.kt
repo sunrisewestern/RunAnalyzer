@@ -762,6 +762,7 @@ private fun RunDetailView(detail: RunDetail, onBack: () -> Unit, onAnalyze: () -
                     listOf(run.meanHeartRate, run.maxHeartRate, run.minHeartRate).fmt("%.0f bpm"),
                     accentColor = PulseCoral,
                 )
+                run.heartRateSource?.let { MetricRow("Heart Rate Source", "$it chest strap") }
                 MetricRow("Estimated VO2max", run.vo2Max?.let { "%.1f ml/kg/min".format(it) } ?: "–")
                 MetricRow(
                     "Training Effect (Aerobic / Anaerobic)",

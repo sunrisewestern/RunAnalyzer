@@ -14,6 +14,7 @@ class HealthAnalyzerApp : Application() {
     val repository by lazy { RunRepository(database.runDao(), samsungHealth, prefs = getSharedPreferences("sync_state", MODE_PRIVATE)) }
     val aiDatabase by lazy { AiDatabase.create(this) }
     val garmin by lazy { com.healthanalyzer.app.data.GarminConnection(this) }
+    val polarH10 by lazy { com.healthanalyzer.app.polar.PolarH10(this, repository) }
     override fun onCreate() {
         super.onCreate()
         // Normally a no-op: WorkManager keeps the schedule itself. This restores it if it was ever lost.

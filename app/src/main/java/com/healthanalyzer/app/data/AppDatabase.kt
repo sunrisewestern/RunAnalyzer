@@ -6,6 +6,7 @@ import androidx.room.Database
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.Transaction
 import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
@@ -104,13 +105,40 @@ interface RunDao {
     @Upsert
     suspend fun upsertOtherWorkouts(workouts: List<OtherWorkoutEntity>)
 
+    // ---- Chest-strap heart rate ----
+
+    @Query("SELECT * FROM runs WHERE startEpochMs < :toMs AND endEpochMs > :fromMs")
+    suspend fun runsOverlapping(fromMs: Long, toMs: Long): List<RunEntity>
+
+    @Query("SELECT * FROM strap_recordings WHERE startEpochMs < :toMs AND endEpochMs > :fromMs ORDER BY startEpochMs")
+    suspend fun strapRecordingsOverlapping(fromMs: Long, toMs: Long): List<StrapRecordingEntity>
+
+    @Query("SELECT * FROM strap_recordings ORDER BY startEpochMs DESC LIMIT 1")
+    fun observeLatestStrapRecording(): Flow<StrapRecordingEntity?>
+
+    @Query("SELECT * FROM strap_recordings ORDER BY id LIMIT :limit OFFSET :offset")
+    suspend fun strapRecordingsPage(limit: Int, offset: Int): List<StrapRecordingEntity>
+
+    @Upsert
+    suspend fun upsertStrapRecordings(recordings: List<StrapRecordingEntity>)
+
+    /** A run and its samples together, so heart rate in the list and in the samples never disagree. */
+    @Transaction
+    suspend fun upsertRunWithDetail(run: RunEntity, detail: RunDetailEntity) {
+        upsertRuns(listOf(run))
+        upsertDetails(listOf(detail))
+    }
+
     @Query("DELETE FROM other_workouts")
     suspend fun deleteAllOtherWorkouts()
 }
 
 @Database(
-    entities = [RunEntity::class, RunDetailEntity::class, DailyRecoveryEntity::class, OtherWorkoutEntity::class],
-    version = 4,
+    entities = [
+        RunEntity::class, RunDetailEntity::class, DailyRecoveryEntity::class, OtherWorkoutEntity::class,
+        StrapRecordingEntity::class,
+    ],
+    version = 5,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -153,9 +181,21 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** v5: chest-strap (Polar H10) recordings, and which strap a run's heart rate came from. */
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE runs ADD COLUMN heartRateSource TEXT")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `strap_recordings` (`id` TEXT NOT NULL, `deviceId` TEXT NOT NULL, " +
+                        "`deviceName` TEXT NOT NULL, `startEpochMs` INTEGER NOT NULL, `endEpochMs` INTEGER NOT NULL, " +
+                        "`intervalSec` INTEGER NOT NULL, `bpmCsv` TEXT NOT NULL, `importedEpochMs` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+                )
+            }
+        }
+
         fun create(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "health_analyzer.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .build()
     }
 }

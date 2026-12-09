@@ -103,6 +103,7 @@ dependencies {
     implementation("com.anthropic:anthropic-java:3.6.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.garmin:fit:21.221.0") // Garmin FIT SDK (reads .fit activity files)
+    implementation("com.github.polarofficial:polar-ble-sdk:9.0.0") // Polar H10 chest strap recordings
 }
 
 kotlin {

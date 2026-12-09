@@ -180,18 +180,46 @@ class RunRepository(
         return count
     }
 
-    private suspend fun store(runs: List<SyncedRun>) {
-        if (runs.isEmpty()) return
+    private suspend fun store(incoming: List<SyncedRun>) {
+        if (incoming.isEmpty()) return
+        val runs = incoming.map { withStrapHeartRate(it) }
         val existing = runs.map { it.run.id }.chunked(500).flatMap { dao.runsByIds(it) }.associateBy { it.id }
         dao.upsertRuns(runs.map { r -> existing[r.run.id]?.let { fillNulls(r.run, it) } ?: r.run })
-        dao.upsertDetails(runs.map {
-            RunDetailEntity(
-                runId = it.run.id,
-                samplesJson = gson.toJson(it.samples),
-                routeJson = gson.toJson(it.route),
-            )
-        })
+        dao.upsertDetails(runs.map { detailOf(it) })
     }
+
+    private fun detailOf(run: SyncedRun) = RunDetailEntity(
+        runId = run.run.id,
+        samplesJson = gson.toJson(run.samples),
+        routeJson = gson.toJson(run.route),
+    )
+
+    /** [run] with chest-strap heart rate when a stored strap recording covers it (see [StrapMerge]). */
+    private suspend fun withStrapHeartRate(run: SyncedRun): SyncedRun {
+        val recordings = dao.strapRecordingsOverlapping(run.run.startEpochMs, run.run.endEpochMs)
+        return if (recordings.isEmpty()) run else StrapMerge.merge(run, recordings)
+    }
+
+    /**
+     * Stores a chest-strap recording and puts its heart rate into the runs already stored that it
+     * covers. Runs that arrive later get it when they are stored. Returns the number of runs updated.
+     */
+    suspend fun addStrapRecording(recording: StrapRecordingEntity): Int {
+        dao.upsertStrapRecordings(listOf(recording))
+        var updated = 0
+        dao.runsOverlapping(recording.startEpochMs, recording.endEpochMs).forEach { run ->
+            val detail = getDetail(run.id) ?: return@forEach
+            val original = SyncedRun(detail.run, detail.samples, detail.route)
+            val merged = withStrapHeartRate(original)
+            if (merged !== original) {
+                dao.upsertRunWithDetail(merged.run, detailOf(merged))
+                updated++
+            }
+        }
+        return updated
+    }
+
+    fun observeLatestStrapRecording() = dao.observeLatestStrapRecording()
 
     /**
      * Two sources describe the same Samsung run: the Data SDK (no running dynamics or sweat loss)

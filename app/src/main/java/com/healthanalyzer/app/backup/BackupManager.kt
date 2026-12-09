@@ -171,6 +171,9 @@ class BackupManager(private val context: Context) {
         }
         table(RUNS, "runs", 500) { l, o -> runDao.runsPage(l, o) }
         table(DETAILS, "run details", 25) { l, o -> runDao.detailsPage(l, o) }
+        // A strap recording is deleted from the strap once downloaded, so this copy is the only one.
+        // Small pages: a long 1 s recording is tens of KB, and a query must fit SQLite's 2 MB window.
+        table(STRAP, "strap recordings", 20) { l, o -> runDao.strapRecordingsPage(l, o) }
         val analyses = aiDao.allAnalyses()
         table(ANALYSES, "AI analyses", Int.MAX_VALUE) { _, o -> if (o == 0) analyses else emptyList() }
         val chats = aiDao.allChats()
@@ -249,6 +252,10 @@ class BackupManager(private val context: Context) {
             runDao.deleteAllDetails(); runDao.deleteAllRuns()
             readLines(z, RUNS, 500, RunEntity::class.java) { batch, n -> runDao.upsertRuns(batch); progress("Restoring runs… $n") }
             readLines(z, DETAILS, 25, RunDetailEntity::class.java) { batch, n -> runDao.upsertDetails(batch); progress("Restoring run details… $n") }
+            // Older backups have none; strap recordings already on this phone are kept either way.
+            if (z.getEntry(STRAP) != null) {
+                readLines(z, STRAP, 200, com.healthanalyzer.app.data.StrapRecordingEntity::class.java) { batch, _ -> runDao.upsertStrapRecordings(batch) }
+            }
         }
         aiDao.deleteAllChatMessages(); aiDao.deleteAllChats(); aiDao.deleteAllAnalyses()
         readLines(z, ANALYSES, 200, AnalysisEntity::class.java) { b, _ -> aiDao.upsertAnalyses(b) }
@@ -331,6 +338,7 @@ class BackupManager(private val context: Context) {
         private const val CHATS = "chats.jsonl"
         private const val MESSAGES = "chat_messages.jsonl"
         private const val PLAN = "plan_workouts.jsonl"
+        private const val STRAP = "strap_recordings.jsonl"
 
         /** Preference files that make up "settings". */
         val PREF_FILES = listOf("athlete_profile", "athlete_baseline", "ai_settings", "garmin_connection", WebDavSettings.PREFS)

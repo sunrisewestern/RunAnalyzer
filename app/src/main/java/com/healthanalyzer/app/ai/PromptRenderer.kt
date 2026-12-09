@@ -313,7 +313,9 @@ class PromptRenderer(
 
     private suspend fun zoneSeconds(r: RunEntity, zones: HrZones.ZoneSet): DoubleArray? {
         if (r.sampleCount == 0) return null
-        return zoneSecondsCache.getOrPut("${r.id}|${r.updatedEpochMs}|${r.sampleCount}|${zones.starts}") {
+        // Heart-rate source and mean change when chest-strap heart rate replaces the watch's.
+        val key = "${r.id}|${r.updatedEpochMs}|${r.sampleCount}|${r.heartRateSource}|${r.meanHeartRate}|${zones.starts}"
+        return zoneSecondsCache.getOrPut(key) {
             val json = dao.getDetail(r.id)?.samplesJson ?: return@getOrPut null
             val samples = withContext(Dispatchers.Default) {
                 runCatching { gson.fromJson(json, Array<Sample>::class.java).toList() }.getOrNull()
