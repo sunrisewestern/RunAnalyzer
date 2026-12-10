@@ -83,6 +83,7 @@ private fun AnalyzePane(vm: AiViewModel, onOpenSettings: () -> Unit) {
     val baseline by vm.baseline.collectAsStateWithLifecycle()
     val useBaseline by vm.useBaseline.collectAsStateWithLifecycle()
     val usePlan by vm.usePlan.collectAsStateWithLifecycle()
+    val compareHr by vm.compareHr.collectAsStateWithLifecycle()
     val planWorkouts by vm.planWorkouts.collectAsStateWithLifecycle()
     var showPrompt by rememberSaveable { mutableStateOf(false) }
     var resultExpanded by rememberSaveable { mutableStateOf(true) }
@@ -302,6 +303,16 @@ private fun AnalyzePane(vm: AiViewModel, onOpenSettings: () -> Unit) {
                                 ),
                             )
                         }
+                    }
+
+                    // Only for runs whose heart rate came from a chest strap.
+                    if (com.healthanalyzer.app.ai.HeartRateCompareContext.applies(run)) {
+                        CompareHeartRateOption(
+                            checked = compareHr,
+                            enabled = usesRun && prompt?.savesBaseline != true,
+                            strapName = run?.heartRateSource.orEmpty(),
+                            onCheckedChange = vm::setCompareHr,
+                        )
                     }
 
                     // Action Button
@@ -748,6 +759,46 @@ private fun PromptBlock(system: String, user: String) {
             }
             Text("User Message Template", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
             Text(user, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/** Analyze tab switch: send both the chest strap's and the watch's heart rate for the AI to compare. */
+@Composable
+internal fun CompareHeartRateOption(
+    checked: Boolean,
+    enabled: Boolean,
+    strapName: String,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Compare Strap & Watch HR", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Text(
+                    if (enabled) "Sends both $strapName and watch heart rate so the AI compares them"
+                    else "Needs a prompt that analyzes a run",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = checked && enabled,
+                onCheckedChange = onCheckedChange,
+                enabled = enabled,
+                modifier = Modifier.testTag("compare_hr_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.primary,
+                    checkedTrackColor = MaterialTheme.colorScheme.primaryContainer,
+                ),
+            )
         }
     }
 }

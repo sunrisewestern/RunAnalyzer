@@ -671,6 +671,15 @@ private fun Dashboard(s: RunSummary) {
 private fun RunDetailView(detail: RunDetail, onBack: () -> Unit, onAnalyze: () -> Unit) {
     val run = detail.run
     val splits = remember(detail) { RunAnalysis.splits(detail.samples, run.distanceM) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val chartData = remember(detail) { com.healthanalyzer.app.data.RunChartData.build(run, detail.samples, detail.route) }
+    val zoneStarts = remember(detail) {
+        val profile = com.healthanalyzer.app.ai.AthleteProfile.load(context)
+        com.healthanalyzer.app.ai.HrZones.zones(profile.activeCustomZones, profile.maxHeartRate)?.starts
+    }
+    val hrComparison = remember(detail) {
+        if (run.heartRateSource == null) null else com.healthanalyzer.app.data.HeartRateComparison.of(detail.samples, run.startEpochMs)
+    }
     val (sourceLabel, sourceColor) = sourceBadge(run, short = false)
 
     LazyColumn(
@@ -743,6 +752,17 @@ private fun RunDetailView(detail: RunDetail, onBack: () -> Unit, onAnalyze: () -
             }
         }
 
+        // Pace, heart rate and the rest over time
+        if (chartData.available.isNotEmpty()) {
+            item {
+                RunChartCard(
+                    data = chartData,
+                    zoneStarts = zoneStarts,
+                    summaries = runChartSummaries(chartData, run, hrComparison),
+                )
+            }
+        }
+
         // Category 1: Core Performance Overview
         item {
             DetailSectionCard(title = "Core Performance") {
@@ -767,6 +787,16 @@ private fun RunDetailView(detail: RunDetail, onBack: () -> Unit, onAnalyze: () -
                 MetricRow(
                     "Training Effect (Aerobic / Anaerobic)",
                     listOf(run.aerobicTrainingEffect, run.anaerobicTrainingEffect).fmt("%.1f"),
+                )
+            }
+        }
+
+        hrComparison?.let { comparison ->
+            item {
+                HeartRateCompareCard(
+                    comparison = comparison,
+                    strapName = run.heartRateSource.orEmpty(),
+                    watchName = com.healthanalyzer.app.ai.HeartRateCompareContext.watchName(run),
                 )
             }
         }

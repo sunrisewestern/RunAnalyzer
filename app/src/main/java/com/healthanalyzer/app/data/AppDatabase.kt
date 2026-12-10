@@ -113,6 +113,9 @@ interface RunDao {
     @Query("SELECT * FROM strap_recordings WHERE startEpochMs < :toMs AND endEpochMs > :fromMs ORDER BY startEpochMs")
     suspend fun strapRecordingsOverlapping(fromMs: Long, toMs: Long): List<StrapRecordingEntity>
 
+    @Query("SELECT * FROM strap_recordings WHERE id = :id")
+    suspend fun strapRecording(id: String): StrapRecordingEntity?
+
     @Query("SELECT * FROM strap_recordings ORDER BY startEpochMs DESC LIMIT 1")
     fun observeLatestStrapRecording(): Flow<StrapRecordingEntity?>
 
@@ -138,7 +141,7 @@ interface RunDao {
         RunEntity::class, RunDetailEntity::class, DailyRecoveryEntity::class, OtherWorkoutEntity::class,
         StrapRecordingEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -193,9 +196,16 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE strap_recordings ADD COLUMN phoneCopy INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE strap_recordings ADD COLUMN rrMsCsv TEXT")
+            }
+        }
+
         fun create(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "health_analyzer.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .build()
     }
 }

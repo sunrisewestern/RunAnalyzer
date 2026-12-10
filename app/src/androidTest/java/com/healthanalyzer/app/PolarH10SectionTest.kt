@@ -2,6 +2,8 @@ package com.healthanalyzer.app
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -32,6 +34,9 @@ class PolarH10SectionTest {
                 onFind = { clicks += "find" },
                 onStart = { clicks += "start" },
                 onStopImport = { clicks += "stopImport" },
+                onCheck = { clicks += "check" },
+                onStopCheck = { clicks += "stopCheck" },
+                onRecordOnPhoneChange = { clicks += "phone:$it" },
                 onForget = { clicks += "forget" },
                 onDismiss = { clicks += "dismiss" },
             )
@@ -64,6 +69,8 @@ class PolarH10SectionTest {
         rule.onNodeWithTag("polarH10Start").assertDoesNotExist()
         rule.onNodeWithTag("polarH10StopImport").performClick()
         assertEquals(listOf("stopImport"), clicks)
+        // Its start time is needed to import it.
+        rule.onNodeWithText("Forget").assertIsNotEnabled()
     }
 
     @Test
@@ -83,6 +90,64 @@ class PolarH10SectionTest {
         rule.onNodeWithTag("polarH10Message").assertTextContains("updated 1 run", substring = true)
         rule.onNodeWithText("OK").performClick()
         assertEquals(listOf("dismiss"), clicks)
+    }
+
+    @Test
+    fun strapIdle_offersCheck() {
+        show(PolarH10State(deviceId = "ABC123", deviceName = "Polar H10"))
+        rule.onNodeWithTag("polarH10LiveBpm").assertDoesNotExist()
+        rule.onNodeWithTag("polarH10Check").assertIsDisplayed().performClick()
+        assertEquals(listOf("check"), clicks)
+    }
+
+    @Test
+    fun checking_showsLiveHeartRateAndStops() {
+        show(PolarH10State(deviceId = "ABC123", busy = true, checking = true, liveBpm = 62, liveContact = true))
+        rule.onNodeWithTag("polarH10LiveBpm").assertTextContains("62 bpm")
+        rule.onNodeWithTag("polarH10Contact").assertTextContains("Good skin contact")
+        rule.onNodeWithTag("polarH10Check").assertDoesNotExist()
+        rule.onNodeWithTag("polarH10Start").assertIsNotEnabled()
+        rule.onNodeWithTag("polarH10StopCheck").performClick()
+        assertEquals(listOf("stopCheck"), clicks)
+    }
+
+    @Test
+    fun checkingWithoutContact_saysSo() {
+        show(PolarH10State(deviceId = "ABC123", busy = true, checking = true, liveContact = false))
+        rule.onNodeWithTag("polarH10LiveBpm").assertTextContains("– bpm")
+        rule.onNodeWithTag("polarH10Contact").assertTextContains("No skin contact", substring = true)
+    }
+
+    @Test
+    fun phoneCopySwitch_changesSetting() {
+        show(PolarH10State(deviceId = "ABC123", deviceName = "Polar H10"))
+        rule.onNodeWithText("Also record on this phone").assertIsDisplayed()
+        rule.onNodeWithTag("polarH10PhoneCopy").assertIsOff().performClick()
+        assertEquals(listOf("phone:true"), clicks)
+        rule.onNodeWithTag("polarH10PhoneStatus").assertDoesNotExist()
+    }
+
+    @Test
+    fun phoneCopyRunning_showsLiveReading() {
+        show(
+            PolarH10State(
+                deviceId = "ABC123", deviceName = "Polar H10", recordingSinceMs = 1_765_000_000_000L,
+                recordOnPhone = true, phoneStreaming = true, phoneConnected = true, phoneBpm = 152, phoneReadings = 600,
+            ),
+        )
+        rule.onNodeWithTag("polarH10PhoneCopy").assertIsOn()
+        rule.onNodeWithTag("polarH10PhoneStatus").assertTextContains("152 bpm · 10 min so far", substring = true)
+    }
+
+    @Test
+    fun phoneCopyReconnecting_saysSo() {
+        show(
+            PolarH10State(
+                deviceId = "ABC123", recordingSinceMs = 1_765_000_000_000L,
+                recordOnPhone = true, phoneStreaming = true, phoneConnected = false, phoneReadings = 120,
+            ),
+        )
+        rule.onNodeWithTag("polarH10PhoneStatus").assertTextContains("reconnecting", substring = true)
     }
 
     @Test

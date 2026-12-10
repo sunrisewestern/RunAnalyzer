@@ -1,5 +1,11 @@
 package com.healthanalyzer.app.ui
 
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import com.healthanalyzer.app.HealthAnalyzerApp
+import com.healthanalyzer.app.polar.PolarH10State
+import java.text.DateFormat
+import java.util.Date
 import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -122,6 +128,8 @@ fun SettingsScreen(vm: AiViewModel, activity: Activity, runsVm: RunsViewModel) {
     var editingPrompt by remember { mutableStateOf<PromptTemplateEntity?>(null) }
     var editingBaseline by remember { mutableStateOf(false) }
     var helpGuide by remember { mutableStateOf<SetupGuide?>(null) }
+    // Set by the hub's Polar H10 tile: Data & Integrations then opens at the strap's section.
+    var scrollToPolar by remember { mutableStateOf(false) }
     val backupVm: BackupViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
 
     // Hoisted scroll states so returning from a deeper layer preserves exact scroll position
@@ -238,6 +246,8 @@ fun SettingsScreen(vm: AiViewModel, activity: Activity, runsVm: RunsViewModel) {
                     runsVm = runsVm,
                     activity = activity,
                     listState = dataListState,
+                    scrollToPolar = scrollToPolar,
+                    onScrolledToPolar = { scrollToPolar = false },
                     onHelp = { helpGuide = it },
                     onBack = { currentLayer = SettingsLayer.HUB },
                 )
@@ -277,6 +287,10 @@ fun SettingsScreen(vm: AiViewModel, activity: Activity, runsVm: RunsViewModel) {
                 listState = hubListState,
                 recapAuto = vm.recapSettings.collectAsStateWithLifecycle().value.autoGenerate,
                 onNavigate = { currentLayer = it },
+                onOpenPolar = {
+                    scrollToPolar = true
+                    currentLayer = SettingsLayer.DATA_INTEGRATIONS
+                },
             )
         }
     }
@@ -296,9 +310,12 @@ private fun SettingsHubScreen(
     listState: LazyListState,
     recapAuto: Boolean,
     onNavigate: (SettingsLayer) -> Unit,
+    onOpenPolar: () -> Unit,
 ) {
     val runsState by runsVm.state.collectAsStateWithLifecycle()
     val runs by runsVm.runs.collectAsStateWithLifecycle()
+    val app = LocalContext.current.applicationContext as HealthAnalyzerApp
+    val strap by app.polarH10.state.collectAsStateWithLifecycle()
 
     LazyColumn(
         state = listState,
@@ -321,64 +338,19 @@ private fun SettingsHubScreen(
             }
         }
 
-        // Live System Overview Card
+        // Live System Overview Card: each tile opens the settings it summarises
         item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-            ) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            "System Status",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        StatusBadge(
-                            text = if (runsState.garminConnected) "Garmin Active" else "Ready",
-                            containerColor = if (runsState.garminConnected) GarminBlue.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = if (runsState.garminConnected) GarminBlue else MaterialTheme.colorScheme.onSurfaceVariant,
-                            dotColor = if (runsState.garminConnected) GarminBlue else MaterialTheme.colorScheme.primary,
-                        )
-                    }
-
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        OverviewMetricTile(
-                            label = "Athlete Profile",
-                            value = profile.maxHeartRate?.let { "$it bpm max" } ?: "Not calibrated",
-                            subtitle = if (profile.useCustomZones) "Custom HR zones" else "Standard 5 zones",
-                            modifier = Modifier.weight(1f),
-                        )
-                        OverviewMetricTile(
-                            label = "AI Engine",
-                            value = if (providers.isEmpty()) "No provider" else "${providers.size} provider(s)",
-                            subtitle = "${prompts.size} prompt template(s)",
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        OverviewMetricTile(
-                            label = "Data Records",
-                            value = "${runs.size} runs",
-                            subtitle = if (runsState.garminConnected) "Garmin connected" else "Manual / Samsung",
-                            modifier = Modifier.weight(1f),
-                        )
-                        OverviewMetricTile(
-                            label = "Security",
-                            value = "Local encrypted",
-                            subtitle = "AES-GCM key cipher",
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
+            SystemStatusCard(
+                maxHeartRate = profile.maxHeartRate,
+                customZones = profile.useCustomZones,
+                providerCount = providers.size,
+                promptCount = prompts.size,
+                runCount = runs.size,
+                garminConnected = runsState.garminConnected,
+                strap = strap,
+                onNavigate = onNavigate,
+                onOpenPolar = onOpenPolar,
+            )
         }
 
         // Section: Personalization & Intelligence
@@ -492,9 +464,11 @@ private fun OverviewMetricTile(
     label: String,
     value: String,
     subtitle: String,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
+        onClick = onClick,
         modifier = modifier,
         shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -503,6 +477,93 @@ private fun OverviewMetricTile(
             Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, maxLines = 1)
             Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        }
+    }
+}
+
+/** The hub's System Status card. Each tile opens the settings it summarises. */
+@Composable
+internal fun SystemStatusCard(
+    maxHeartRate: Int?,
+    customZones: Boolean,
+    providerCount: Int,
+    promptCount: Int,
+    runCount: Int,
+    garminConnected: Boolean,
+    strap: PolarH10State,
+    onNavigate: (SettingsLayer) -> Unit,
+    onOpenPolar: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "System Status",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                StatusBadge(
+                    text = if (garminConnected) "Garmin Active" else "Ready",
+                    containerColor = if (garminConnected) GarminBlue.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (garminConnected) GarminBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                    dotColor = if (garminConnected) GarminBlue else MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OverviewMetricTile(
+                    label = "Athlete Profile",
+                    value = maxHeartRate?.let { "$it bpm max" } ?: "Not calibrated",
+                    subtitle = if (customZones) "Custom HR zones" else "Standard 5 zones",
+                    onClick = { onNavigate(SettingsLayer.ATHLETE_PROFILE) },
+                    modifier = Modifier.weight(1f).testTag("statusTileProfile"),
+                )
+                OverviewMetricTile(
+                    label = "AI Engine",
+                    value = if (providerCount == 0) "No provider" else "$providerCount provider(s)",
+                    subtitle = "$promptCount prompt template(s)",
+                    onClick = { onNavigate(SettingsLayer.AI_CONFIG) },
+                    modifier = Modifier.weight(1f).testTag("statusTileAi"),
+                )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OverviewMetricTile(
+                    label = "Data Records",
+                    value = "$runCount runs",
+                    subtitle = if (garminConnected) "Garmin connected" else "Manual / Samsung",
+                    onClick = { onNavigate(SettingsLayer.DATA_INTEGRATIONS) },
+                    modifier = Modifier.weight(1f).testTag("statusTileData"),
+                )
+                OverviewMetricTile(
+                    label = "Security",
+                    value = "Local encrypted",
+                    subtitle = "AES-GCM key cipher",
+                    onClick = { onNavigate(SettingsLayer.BACKUP_RESTORE) },
+                    modifier = Modifier.weight(1f).testTag("statusTileSecurity"),
+                )
+            }
+            OverviewMetricTile(
+                label = "Polar H10",
+                value = strap.deviceName ?: "Not set up",
+                subtitle = when {
+                    strap.deviceId == null -> "Tap to find your chest strap"
+                    strap.recordingSinceMs != null ->
+                        "Recording since ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(strap.recordingSinceMs))}"
+                    else -> "Not recording" + (strap.batteryPercent?.let { " · battery $it%" } ?: "")
+                },
+                onClick = onOpenPolar,
+                modifier = Modifier.fillMaxWidth().testTag("statusTilePolar"),
+            )
         }
     }
 }
@@ -1451,9 +1512,17 @@ private fun DataIntegrationsSubScreen(
     runsVm: RunsViewModel,
     activity: Activity,
     listState: LazyListState,
+    scrollToPolar: Boolean,
+    onScrolledToPolar: () -> Unit,
     onHelp: (SetupGuide) -> Unit,
     onBack: () -> Unit,
 ) {
+    LaunchedEffect(scrollToPolar) {
+        if (scrollToPolar) {
+            listState.scrollToItem(POLAR_SECTION_INDEX)
+            onScrolledToPolar()
+        }
+    }
     LazyColumn(
         state = listState,
         contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 120.dp),
@@ -1509,6 +1578,7 @@ private fun DataIntegrationsSubScreen(
             }
         }
 
+        // Item POLAR_SECTION_INDEX: keep it in step when adding items above.
         item { SectionHeader("Polar H10 Chest Strap") }
         item {
             Card(
@@ -1538,6 +1608,9 @@ private fun DataIntegrationsSubScreen(
         }
     }
 }
+
+/** Index of the Polar H10 header in [DataIntegrationsSubScreen]'s list. */
+private const val POLAR_SECTION_INDEX = 7
 
 // -----------------------------------------------------------------------------
 // LAYER 2: BACKUP & RESTORE

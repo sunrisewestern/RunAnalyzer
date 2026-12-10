@@ -139,6 +139,16 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
         _usePlan.value = use
     }
 
+    private val _compareHr = MutableStateFlow(com.healthanalyzer.app.ai.HeartRateCompareContext.useInAnalyses(app))
+
+    /** Whether analyses of strap-recorded runs get both devices' heart rate to compare. */
+    val compareHr: StateFlow<Boolean> = _compareHr.asStateFlow()
+
+    fun setCompareHr(use: Boolean) {
+        com.healthanalyzer.app.ai.HeartRateCompareContext.setUseInAnalyses(getApplication(), use)
+        _compareHr.value = use
+    }
+
     private val _importing = MutableStateFlow(false)
     val importing: StateFlow<Boolean> = _importing.asStateFlow()
 
@@ -256,6 +266,10 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
                 system = listOf(renderer.render(prompt.systemPrompt, detail), provider.extraSystem)
                     .filter { it.isNotBlank() }.joinToString("\n\n")
                 user = renderer.render(prompt.userTemplate, detail)
+                // Strap vs watch heart rate follows the run it is about.
+                if (_compareHr.value && detail != null && !prompt.savesBaseline) {
+                    com.healthanalyzer.app.ai.HeartRateCompareContext.text(detail)?.let { user = "$user\n\n$it" }
+                }
                 val savedBaseline = _baseline.value
                 val templateHasBaseline = "{{baseline}}" in prompt.userTemplate || "{{baseline}}" in prompt.systemPrompt
                 // The plan goes in front of the request, after the baseline (which is added in front of it).
@@ -1105,6 +1119,7 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
         _baseline.value = Baseline.load(app)
         _useBaseline.value = Baseline.useInAnalyses(app)
         _usePlan.value = com.healthanalyzer.app.ai.PlanContext.useInAnalyses(app)
+        _compareHr.value = com.healthanalyzer.app.ai.HeartRateCompareContext.useInAnalyses(app)
         _themeConfig.value = ThemeConfig.load(app)
         _planInfo.value = com.healthanalyzer.app.ai.PlanInfo.load(app)
         _recapSettings.value = com.healthanalyzer.app.ai.RecapSettings.load(app)

@@ -1,6 +1,8 @@
 package com.healthanalyzer.app.ui
 
 import android.content.pm.PackageManager
+import android.os.Build
+import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -9,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -40,12 +43,18 @@ fun PolarH10Card() {
     var pending by remember { mutableStateOf<(() -> Unit)?>(null) }
     var denied by remember { mutableStateOf(false) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        denied = !result.values.all { it }
+        // Only Bluetooth is needed; without notifications the phone copy still records, just unseen.
+        denied = !result.filterKeys { it in PolarH10.permissions }.values.all { it }
         if (!denied) pending?.invoke()
         pending = null
     }
-    fun withBluetooth(action: () -> Unit) {
-        val missing = PolarH10.permissions.filter {
+    fun withBluetooth(action: () -> Unit, alsoNotifications: Boolean = false) {
+        val notifications = if (alsoNotifications && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            listOf(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            emptyList()
+        }
+        val missing = (PolarH10.permissions.toList() + notifications).filter {
             ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
@@ -64,6 +73,11 @@ fun PolarH10Card() {
         onFind = { withBluetooth(strap::findStrap) },
         onStart = { withBluetooth(strap::startRecording) },
         onStopImport = { withBluetooth(strap::stopAndImport) },
+        onCheck = { withBluetooth(strap::checkStrap) },
+        onStopCheck = strap::stopChecking,
+        onRecordOnPhoneChange = { on ->
+            if (on) withBluetooth({ strap.setRecordOnPhone(true) }, alsoNotifications = true) else strap.setRecordOnPhone(false)
+        },
         onForget = strap::forgetStrap,
         onDismiss = { denied = false; strap.dismissMessage() },
     )
@@ -71,7 +85,43 @@ fun PolarH10Card() {
 
 private fun describe(recording: StrapRecordingEntity): String {
     val minutes = (recording.endEpochMs - recording.startEpochMs) / 60_000
-    return "Last import: ${PolarH10.formatTime(recording.startEpochMs)}, $minutes min"
+    val copy = if (recording.phoneCopy) " (recorded on the phone)" else ""
+    return "Last import: ${PolarH10.formatTime(recording.startEpochMs)}, $minutes min$copy"
+}
+
+/** "Also record on this phone": the setting, and the phone copy's live status while it runs. */
+@Composable
+private fun PhoneCopyOption(state: PolarH10State, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Also record on this phone", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                "A backup if the strap's memory fails. The phone has to come along on the run. " +
+                    "The strap's own recording wins; the phone's fills its gaps.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = state.recordOnPhone,
+            onCheckedChange = onChange,
+            enabled = !state.busy,
+            modifier = Modifier.testTag("polarH10PhoneCopy"),
+        )
+    }
+    if (state.phoneStreaming) {
+        val minutes = state.phoneReadings / 60
+        Text(
+            when {
+                !state.phoneConnected -> "On the phone: reconnecting to the strap… ($minutes min so far)"
+                state.phoneBpm != null -> "On the phone: ${state.phoneBpm} bpm · $minutes min so far"
+                else -> "On the phone: connected, waiting for heart rate…"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = PulseCoral,
+            modifier = Modifier.testTag("polarH10PhoneStatus"),
+        )
+    }
 }
 
 /** The Polar H10 card's content; stateless so it can be tested with any [state]. */
@@ -83,6 +133,9 @@ fun PolarH10Section(
     onFind: () -> Unit,
     onStart: () -> Unit,
     onStopImport: () -> Unit,
+    onCheck: () -> Unit,
+    onStopCheck: () -> Unit,
+    onRecordOnPhoneChange: (Boolean) -> Unit,
     onForget: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -118,6 +171,7 @@ fun PolarH10Section(
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.testTag("polarH10Status"),
             )
+            PhoneCopyOption(state, onRecordOnPhoneChange)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (state.recordingSinceMs == null) {
                     Button(
@@ -139,8 +193,23 @@ fun PolarH10Section(
                         modifier = Modifier.testTag("polarH10StopImport"),
                     ) { Text("Stop & import") }
                 }
-                TextButton(onClick = onForget, enabled = !state.busy) {
-                    Text("Forget", color = MaterialTheme.colorScheme.error)
+            }
+            if (state.checking) {
+                LiveHeartRate(state, onStopCheck)
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = onCheck,
+                        enabled = !state.busy,
+                        modifier = Modifier.testTag("polarH10Check"),
+                    ) { Text("Check strap") }
+                    // Not while a recording runs: its start time is needed to import it.
+                    TextButton(
+                        onClick = onForget,
+                        enabled = !state.busy && state.recordingSinceMs == null && !state.phoneStreaming,
+                    ) {
+                        Text("Forget", color = MaterialTheme.colorScheme.error)
+                    }
                 }
             }
         }
@@ -159,5 +228,29 @@ fun PolarH10Section(
                 TextButton(onClick = onDismiss) { Text("OK") }
             }
         }
+    }
+}
+
+/** The live reading shown while the strap is being checked. */
+@Composable
+private fun LiveHeartRate(state: PolarH10State, onStop: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(
+            state.liveBpm?.let { "$it bpm" } ?: "– bpm",
+            style = MaterialTheme.typography.headlineSmall,
+            color = PulseCoral,
+            modifier = Modifier.testTag("polarH10LiveBpm"),
+        )
+        Text(
+            when (state.liveContact) {
+                true -> "Good skin contact"
+                false -> "No skin contact: moisten the electrodes"
+                null -> if (state.liveBpm == null) "Waiting for a reading…" else ""
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f).testTag("polarH10Contact"),
+        )
+        TextButton(onClick = onStop, modifier = Modifier.testTag("polarH10StopCheck")) { Text("Stop") }
     }
 }

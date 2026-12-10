@@ -1,17 +1,20 @@
 package com.healthanalyzer.app.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.healthanalyzer.app.samsung.SyncedRun
+import java.util.Locale
 
 /**
- * Heart rate recorded by a chest strap (Polar H10) in its own memory, downloaded after the run.
- * Kept apart from runs: a strap can't be read again once its recording is deleted, and the run
- * it belongs to may arrive later (or again) from the watch.
+ * Heart rate recorded by a chest strap (Polar H10): either in the strap's own memory and
+ * downloaded after the run, or streamed live to the phone ([phoneCopy]). Kept apart from runs: a
+ * strap can't be read again once its recording is deleted, and the run it belongs to may arrive
+ * later (or again) from the watch.
  */
 @Entity(tableName = "strap_recordings")
 data class StrapRecordingEntity(
-    /** Strap device id + "#" + start epoch ms. */
+    /** Strap device id + "#" + start epoch ms, + "#phone" for a [phoneCopy]. */
     @PrimaryKey val id: String,
     val deviceId: String,
     /** Shown on the runs it is used for, e.g. "Polar H10". */
@@ -23,6 +26,10 @@ data class StrapRecordingEntity(
     /** One reading per interval from [startEpochMs], bpm, comma-separated; 0 = no reading. */
     val bpmCsv: String,
     val importedEpochMs: Long,
+    /** Streamed to the phone during the run rather than downloaded from the strap's memory. */
+    @ColumnInfo(defaultValue = "0") val phoneCopy: Boolean = false,
+    /** RR intervals in ms, in order, comma-separated; -1 marks a break in the connection. Phone copies only. */
+    val rrMsCsv: String? = null,
 ) {
     /** (epoch ms, bpm) of every valid reading, oldest first. */
     fun readings(): List<Pair<Long, Float>> = bpmCsv.split(',').mapIndexedNotNull { i, text ->
@@ -66,12 +73,10 @@ object StrapMerge {
         val endMs = run.run.endEpochMs
         val durationMs = endMs - startMs
         if (durationMs <= 0) return run
-        val usable = recordings.filter { it.startEpochMs < endMs && it.endEpochMs > startMs }
+        // Only recordings with readings inside the run, so an empty one can't set the interval or name.
+        val usable = recordings.filter { recording -> recording.readings().any { it.first in startMs..endMs } }
         if (usable.isEmpty()) return run
-        val points = usable.flatMap { it.readings() }
-            .filter { it.first in startMs..endMs }
-            .sortedBy { it.first }
-            .distinctBy { it.first }
+        val points = pooledReadings(usable, startMs, endMs)
         if (points.size < 2) return run
         // The coarser interval, so 5 s readings aren't counted as gaps when mixed with 1 s ones.
         val intervalMs = usable.maxOf { it.intervalSec } * 1000L
@@ -82,16 +87,55 @@ object StrapMerge {
             meanHeartRate = values.average().toFloat(),
             maxHeartRate = values.max(),
             minHeartRate = values.min(),
-            heartRateSource = usable.first().deviceName,
+            heartRateSource = (usable.firstOrNull { !it.phoneCopy } ?: usable.first()).deviceName,
         )
         val samples = if (run.samples.isEmpty()) {
-            points.map { (t, bpm) -> Sample(t = t, hr = bpm, cadence = null, speed = null, power = null) }
+            points.map { (t, bpm) -> Sample(t = t, hr = bpm, cadence = null, speed = null, power = null, hrFromStrap = true) }
         } else {
             val tolerance = maxOf(2 * intervalMs, MIN_TOLERANCE_MS)
-            // Where the strap has a gap (late start, lost contact) the watch's reading stays.
-            run.samples.map { it.copy(hr = nearest(points, it.t, tolerance) ?: it.hr) }
+            run.samples.map { sample ->
+                // A run merged before keeps the watch's reading in watchHr.
+                val watch = if (sample.hrFromStrap == true) sample.watchHr else sample.hr
+                val fromStrap = nearest(points, sample.t, tolerance)
+                // Where the strap has a gap (late start, lost contact) the watch's reading stays.
+                if (fromStrap == null) {
+                    sample.copy(hr = watch, hrFromStrap = null, watchHr = null)
+                } else {
+                    sample.copy(hr = fromStrap, hrFromStrap = true, watchHr = watch)
+                }
+            }
         }
         return run.copy(run = merged.copy(sampleCount = samples.size), samples = samples)
+    }
+
+    /**
+     * Readings between [startMs] and [endMs], oldest first. The strap's own recordings win; a phone
+     * copy (streamed live) fills the slots where they have no reading and the time they don't
+     * cover, or stands in when there is no own recording.
+     */
+    internal fun pooledReadings(recordings: List<StrapRecordingEntity>, startMs: Long, endMs: Long): List<Pair<Long, Float>> {
+        fun inRun(list: List<StrapRecordingEntity>) = list.flatMap { it.readings() }
+            .filter { it.first in startMs..endMs }
+            .sortedBy { it.first }
+            .distinctBy { it.first }
+        val ownRecordings = recordings.filter { !it.phoneCopy }
+        val own = inRun(ownRecordings)
+        val phone = inRun(recordings.filter { it.phoneCopy })
+        if (own.isEmpty()) return phone
+        if (phone.isEmpty()) return own
+        // A phone reading is used unless it falls on a slot of the strap's own recording that has a reading.
+        val ownSlots = ownRecordings.map { recording ->
+            recording to recording.bpmCsv.split(',').map { it.trim().toIntOrNull() ?: 0 }
+        }
+        val fill = phone.filter { (t, _) ->
+            ownSlots.none { (recording, values) ->
+                val intervalMs = recording.intervalSec * 1000L
+                if (t < recording.startEpochMs - intervalMs / 2 || t >= recording.endEpochMs) return@none false
+                val slot = ((t - recording.startEpochMs + intervalMs / 2) / intervalMs).toInt()
+                values.getOrNull(slot)?.let { it in StrapRecordingEntity.MIN_BPM..StrapRecordingEntity.MAX_BPM } == true
+            }
+        }
+        return (own + fill).sortedBy { it.first }.distinctBy { it.first }
     }
 
     /** Time the readings cover, as a share of [durationMs]; a gap over 3 intervals counts as missing. */
@@ -113,4 +157,106 @@ object StrapMerge {
     }
 
     private const val MIN_TOLERANCE_MS = 2_500L
+}
+
+/**
+ * Chest strap vs watch heart rate over the samples of a run merged by [StrapMerge], where
+ * [Sample.hr] is the strap's reading and [Sample.watchHr] the watch's.
+ */
+data class HeartRateComparison(
+    /** Samples where both devices had a reading. */
+    val pairs: Int,
+    val strapMean: Double,
+    val watchMean: Double,
+    val strapMax: Double,
+    val watchMax: Double,
+    /** Mean of |watch − strap|. */
+    val meanAbsDiff: Double,
+    /** Share of paired samples where the devices are within [CLOSE_BPM]. */
+    val withinClose: Double,
+    /** Average of each device per [bucketSec] from the run's start; buckets without pairs are left out. */
+    val buckets: List<Bucket>,
+    val bucketSec: Int,
+) {
+    data class Bucket(val startSec: Long, val strap: Double, val watch: Double)
+
+    /** Watch average minus strap average: negative when the watch reads low. */
+    val meanDiff: Double get() = watchMean - strapMean
+
+    /** The bucket where the devices differ most, or null when there are none. */
+    val widestGap: Bucket? get() = buckets.maxByOrNull { kotlin.math.abs(it.watch - it.strap) }
+
+    /** Text for an AI prompt: the summary, then the devices side by side over time. */
+    fun promptText(strapName: String, watchName: String): String = buildString {
+        fun fmt(pattern: String, value: Double) = String.format(Locale.US, pattern, value)
+        fun bpm(value: Double) = "${fmt("%.0f", value)} bpm"
+        val unit = if (bucketSec == 60) "minute" else "$bucketSec s"
+        appendLine("Heart rate from two devices on this run ($strapName chest strap, used for this run's heart rate, vs $watchName):")
+        appendLine("- Compared: $pairs paired readings")
+        appendLine("- Average: strap ${bpm(strapMean)}, watch ${bpm(watchMean)} (watch ${signed(meanDiff)} bpm)")
+        appendLine("- Max: strap ${bpm(strapMax)}, watch ${bpm(watchMax)}")
+        appendLine("- Typical difference: ${fmt("%.1f", meanAbsDiff)} bpm; within ±$CLOSE_BPM bpm ${fmt("%.0f", withinClose * 100)}% of the time")
+        widestGap?.let {
+            appendLine("- Largest gap: at ${clock(it.startSec)}, strap ${bpm(it.strap)} vs watch ${bpm(it.watch)}")
+        }
+        appendLine("Per $unit from the start of the run (time: strap / watch, bpm):")
+        buckets.forEach { appendLine("${clock(it.startSec)}: ${fmt("%.0f", it.strap)} / ${fmt("%.0f", it.watch)}") }
+        append(
+            "Compare the two devices: how well they agree, where and why they differ (start-up lag, " +
+                "cadence lock, arm movement, strap contact), and which to trust for this run's zones and effort.",
+        )
+    }
+
+    companion object {
+        const val CLOSE_BPM = 5
+
+        /** Most rows the per-time table gets; longer runs use longer buckets. */
+        private const val MAX_BUCKETS = 120
+
+        /**
+         * Compares the devices over the samples where the strap's reading replaced the watch's and
+         * both are plausible; null when fewer than [minPairs]. Times count from [runStartMs].
+         */
+        fun of(samples: List<Sample>, runStartMs: Long, minPairs: Int = 10): HeartRateComparison? {
+            val valid = StrapRecordingEntity.MIN_BPM.toFloat()..StrapRecordingEntity.MAX_BPM.toFloat()
+            val paired = samples.mapNotNull { sample ->
+                if (sample.hrFromStrap != true) return@mapNotNull null
+                val strap = sample.hr?.takeIf { it in valid } ?: return@mapNotNull null
+                val watch = sample.watchHr?.takeIf { it in valid } ?: return@mapNotNull null
+                Triple(sample.t, strap.toDouble(), watch.toDouble())
+            }.sortedBy { it.first }.distinctBy { it.first }
+            if (paired.size < minPairs) return null
+            val spanSec = maxOf(0L, (paired.last().first - runStartMs) / 1000)
+            // Whole minutes, longer when needed to keep the table within MAX_BUCKETS rows.
+            val bucketSec = maxOf(60, (((spanSec + 1 + MAX_BUCKETS - 1) / MAX_BUCKETS + 59) / 60 * 60).toInt())
+            val buckets = paired.groupBy { maxOf(0L, it.first - runStartMs) / 1000 / bucketSec }
+                .toSortedMap()
+                .map { (index, group) ->
+                    Bucket(index * bucketSec, group.map { it.second }.average(), group.map { it.third }.average())
+                }
+            val diffs = paired.map { kotlin.math.abs(it.third - it.second) }
+            return HeartRateComparison(
+                pairs = paired.size,
+                strapMean = paired.map { it.second }.average(),
+                watchMean = paired.map { it.third }.average(),
+                strapMax = paired.maxOf { it.second },
+                watchMax = paired.maxOf { it.third },
+                meanAbsDiff = diffs.average(),
+                withinClose = diffs.count { it <= CLOSE_BPM }.toDouble() / diffs.size,
+                buckets = buckets,
+                bucketSec = bucketSec,
+            )
+        }
+
+        private fun signed(value: Double) =
+            (if (value >= 0) "+" else "−") + String.format(Locale.US, "%.1f", kotlin.math.abs(value))
+
+        /** Elapsed time as m:ss, or h:mm:ss past an hour. */
+        fun clock(seconds: Long): String {
+            val hours = seconds / 3600
+            val minutes = seconds % 3600 / 60
+            val secs = seconds % 60
+            return if (hours > 0) "%d:%02d:%02d".format(hours, minutes, secs) else "%d:%02d".format(minutes, secs)
+        }
+    }
 }

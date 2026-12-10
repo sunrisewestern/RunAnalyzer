@@ -103,6 +103,10 @@ data class Sample(
     val gct: Float? = null,
     /** Vertical oscillation, mm (Garmin FIT only). */
     val vo: Float? = null,
+    /** True where [hr] is a chest strap's reading (see StrapMerge); null where it is the watch's. */
+    val hrFromStrap: Boolean? = null,
+    /** Where [hrFromStrap]: the watch's own reading at this time, null when it had none. */
+    val watchHr: Float? = null,
 )
 
 /** One GPS point from ExerciseSession.route. */

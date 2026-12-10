@@ -182,7 +182,16 @@ class RunRepository(
 
     private suspend fun store(incoming: List<SyncedRun>) {
         if (incoming.isEmpty()) return
-        val runs = incoming.map { withStrapHeartRate(it) }
+        val runs = incoming.map { run ->
+            // A source without samples (e.g. an export lacking live data) mustn't wipe the stored ones.
+            val stored = if (run.samples.isEmpty()) getDetail(run.run.id) else null
+            val withSamples = if (stored != null && stored.samples.isNotEmpty()) {
+                run.copy(samples = stored.samples, route = run.route.ifEmpty { stored.route })
+            } else {
+                run
+            }
+            withStrapHeartRate(withSamples)
+        }
         val existing = runs.map { it.run.id }.chunked(500).flatMap { dao.runsByIds(it) }.associateBy { it.id }
         dao.upsertRuns(runs.map { r -> existing[r.run.id]?.let { fillNulls(r.run, it) } ?: r.run })
         dao.upsertDetails(runs.map { detailOf(it) })
@@ -220,6 +229,11 @@ class RunRepository(
     }
 
     fun observeLatestStrapRecording() = dao.observeLatestStrapRecording()
+
+    /** Saves [recording] without touching runs: for a phone copy still being recorded. */
+    suspend fun saveStrapRecording(recording: StrapRecordingEntity) = dao.upsertStrapRecordings(listOf(recording))
+
+    suspend fun strapRecording(id: String) = dao.strapRecording(id)
 
     /**
      * Two sources describe the same Samsung run: the Data SDK (no running dynamics or sweat loss)
