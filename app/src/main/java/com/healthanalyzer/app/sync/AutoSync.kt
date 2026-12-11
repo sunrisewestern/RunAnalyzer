@@ -8,6 +8,8 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.healthanalyzer.app.HealthAnalyzerApp
+import com.healthanalyzer.app.assistant.AssistantServerSettings
+import com.healthanalyzer.app.assistant.AssistantUploader
 import com.healthanalyzer.app.healthconnect.HealthConnectSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -119,11 +121,15 @@ class AutoSyncRunner(private val app: HealthAnalyzerApp) {
             samsung()?.let(::add)
             garmin()?.let(::add)
             healthConnect(background)?.let(::add)
+            // Last, so the server gets what the sources just brought in.
+            assistantServer()?.let(::add)
         }
         val now = System.currentTimeMillis()
         val status = AutoSyncStatus(
             now, (dao.runCount() - before).coerceAtLeast(0), outcomes,
-            completeEpochMs = if (outcomes.all { it.ok }) now else last.completeEpochMs,
+            // A failed upload to the assistant server (offline, wrong token) mustn't make every app
+            // open pull all sources again; the next sync retries the upload anyway.
+            completeEpochMs = if (outcomes.filter { it.source != ASSISTANT_SERVER }.all { it.ok }) now else last.completeEpochMs,
         )
         AutoSyncStatus.save(app, status)
         shared(app).value = status
@@ -162,6 +168,15 @@ class AutoSyncRunner(private val app: HealthAnalyzerApp) {
         )
     }
 
+    /** Uploads to the user's AI assistant server (MCP), when one is set up. */
+    private suspend fun assistantServer(): SourceOutcome? {
+        if (!AssistantServerSettings.load(app).configured) return null
+        return guarded { AssistantUploader(app).upload() }.fold(
+            { SourceOutcome(ASSISTANT_SERVER, true, it) },
+            { SourceOutcome(ASSISTANT_SERVER, false, it.message ?: it.javaClass.simpleName) },
+        )
+    }
+
     /** runCatching that lets cancellation through. */
     private inline fun <T> guarded(block: () -> T): Result<T> =
         runCatching(block).onFailure { if (it is CancellationException) throw it }
@@ -170,6 +185,7 @@ class AutoSyncRunner(private val app: HealthAnalyzerApp) {
         const val SAMSUNG = "Samsung Health"
         const val GARMIN = "Garmin"
         const val HEALTH_CONNECT = "Health Connect"
+        const val ASSISTANT_SERVER = "AI assistant server"
 
         /** Opening the app syncs at most this often. */
         const val OPEN_THROTTLE_MS = 15 * 60_000L

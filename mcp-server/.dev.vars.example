@@ -1,0 +1,3 @@
+# A long random secret (at least 16 characters), e.g. from: openssl rand -hex 32
+# The app and every AI assistant send it as "Authorization: Bearer <ACCESS_TOKEN>".
+ACCESS_TOKEN=

@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "run-analyzer-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+  // The Deploy to Cloudflare button creates this database in the user's own account.
+  "d1_databases": [
+    { "binding": "DB", "database_name": "run-analyzer" }
+  ]
+  // Secret ACCESS_TOKEN: listed in .dev.vars.example; set with `npx wrangler secret put ACCESS_TOKEN`.
+}

@@ -13,9 +13,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import com.healthanalyzer.app.assistant.AssistantServerSettings
+import com.healthanalyzer.app.assistant.AssistantUploadStatus
+import com.healthanalyzer.app.assistant.AssistantUploader
 
 data class UiState(
     val permissionsGranted: Boolean? = null,
@@ -237,8 +241,67 @@ class RunsViewModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 _state.update { it.copy(autoSyncing = false) }
                 refreshGarminState()
+                // The sync uploads to the assistant server too.
+                _assistantStatus.value = AssistantUploadStatus.load(getApplication())
             }
         }
+    }
+
+    // ---- AI assistant server (MCP) --------------------------------------------------------------
+
+    private val _assistantSettings = MutableStateFlow(AssistantServerSettings.load(app))
+    val assistantSettings: StateFlow<AssistantServerSettings> = _assistantSettings.asStateFlow()
+
+    private val _assistantStatus = MutableStateFlow(AssistantUploadStatus.load(app))
+    val assistantStatus: StateFlow<AssistantUploadStatus> = _assistantStatus.asStateFlow()
+
+    /** Save, disconnect and uploads started here that haven't finished; > 0 shows "Uploading…". */
+    private val assistantJobs = MutableStateFlow(0)
+    val assistantUploading: StateFlow<Boolean> =
+        assistantJobs.map { it > 0 }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /**
+     * Runs [block] under the sync lock (the same one syncs, imports and the background worker
+     * hold), so a server is never changed or disconnected while an upload to it is half done.
+     */
+    private fun assistantJob(block: suspend () -> Unit) {
+        assistantJobs.update { it + 1 }
+        viewModelScope.launch {
+            try {
+                com.healthanalyzer.app.sync.AutoSyncRunner.exclusive { block() }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                // Uploads save their own failure; this also covers saving the settings failing.
+                AssistantUploadStatus.save(getApplication(), AssistantUploadStatus(System.currentTimeMillis(), false, e.message ?: e.javaClass.simpleName))
+            } finally {
+                _assistantSettings.value = AssistantServerSettings.load(getApplication())
+                _assistantStatus.value = AssistantUploadStatus.load(getApplication())
+                assistantJobs.update { it - 1 }
+            }
+        }
+    }
+
+    /** Saves the server and uploads right away, so a wrong address or token shows at once. */
+    fun saveAssistantServer(url: String, token: String) {
+        if (assistantJobs.value > 0) return
+        assistantJob {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { AssistantServerSettings.save(getApplication(), url, token) }
+            // Show the saved server (and "Uploading…") while the first upload runs.
+            val saved = AssistantServerSettings.load(getApplication())
+            _assistantSettings.value = saved
+            _assistantStatus.value = AssistantUploadStatus.load(getApplication())
+            if (saved.configured) AssistantUploader(container).upload()
+        }
+    }
+
+    fun disconnectAssistantServer() {
+        if (assistantJobs.value > 0) return
+        assistantJob { AssistantServerSettings.clear(getApplication()) }
+    }
+
+    fun uploadToAssistantNow() {
+        if (assistantJobs.value > 0) return
+        assistantJob { AssistantUploader(container).upload() }
     }
 
     fun refreshGarminState() = _state.update {

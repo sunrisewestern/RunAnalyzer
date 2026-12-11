@@ -1594,6 +1594,20 @@ private fun DataIntegrationsSubScreen(
             }
         }
 
+        item { SectionHeader("AI Assistant Server (MCP)") }
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    AssistantServerCard(runsVm)
+                }
+            }
+        }
+
         item { SectionHeader("Samsung Health & Data Storage") }
         item {
             Card(
@@ -2320,6 +2334,21 @@ private fun CodexSignInCard(vm: AiViewModel, form: ProviderForm) {
             }
         }
     }
+}
+
+@Composable
+private fun AssistantServerCard(runsVm: RunsViewModel) {
+    val settings by runsVm.assistantSettings.collectAsStateWithLifecycle()
+    val status by runsVm.assistantStatus.collectAsStateWithLifecycle()
+    val uploading by runsVm.assistantUploading.collectAsStateWithLifecycle()
+    AssistantServerSection(
+        settings = settings,
+        status = status,
+        uploading = uploading,
+        onSave = runsVm::saveAssistantServer,
+        onDisconnect = runsVm::disconnectAssistantServer,
+        onUploadNow = runsVm::uploadToAssistantNow,
+    )
 }
 
 @Composable
