@@ -131,7 +131,8 @@ data class Baseline(
  *  {{athlete}}            profile: max/resting HR, notes, goals
  *  {{language}}           reply language from the profile
  *  {{today}}              today's date
- *  {{run}}                the selected run in depth: metrics, km splits, pauses, HR zones, drift
+ *  {{run}}                the selected run in depth: metrics, HR source, weather, the athlete's notes, km splits,
+ *                         pauses, HR zones, drift, heart rate over time
  *  {{recent_runs}}        one line per session in the last 28 days ({{recent_runs:N}} for N days)
  *  {{weekly_summary}}     weekly totals, HR-zone minutes and load, last 12 weeks ({{weekly_summary:N}} for N weeks)
  *  {{recovery}}           sleep, energy score and resting HR per day, last 14 days ({{recovery:N}} for N days)
@@ -163,7 +164,8 @@ class PromptRenderer(
                 val day = localStart(it.run).toLocalDate()
                 TrainingLoad.recoveryOn(day, dao.recoveryBetween(day.minusDays(28).toString(), day.toString()))
             }
-            out = out.replace("{{run}}", run?.let { runDetail(it, maxHr) + (recovery?.let { r -> "\n\n$r" } ?: "") } ?: "(no run selected)")
+            val weather = run?.takeIf { RunPromptOptions.weather(context) }?.let { RunWeatherLookup.promptText(context, it) }
+            out = out.replace("{{run}}", run?.let { runDetail(it, maxHr, weather) + (recovery?.let { r -> "\n\n$r" } ?: "") } ?: "(no run selected)")
         }
         out = RECENT.replace(out) { m ->
             val days = m.groupValues[1].toIntOrNull() ?: 28
@@ -324,13 +326,16 @@ class PromptRenderer(
         }
     }
 
-    private fun runDetail(d: RunDetail, maxHr: Int?): String {
+    private fun runDetail(d: RunDetail, maxHr: Int?, weather: String?): String {
         val r = d.run
+        val merged = RunHeartRate.source(r, d.samples) == RunHeartRate.Source.MERGED
+        val hrTable = if (RunPromptOptions.hrTable(context)) RunHeartRate.table(d.samples, r.startEpochMs, r.distanceM, markWatch = merged) else null
         return buildString {
             appendLine("${typeLabel(r.exerciseType)} on ${localStart(r).format(DATE_TIME)}${r.title?.let { " – $it" } ?: ""}")
             appendLine("Distance: ${km(r)} km · Moving time: ${RunAnalysis.formatDuration(r.durationSec)} · Avg pace: ${RunAnalysis.formatPace(pace(r))}/km")
             appendLine("Elapsed (incl. pauses): ${RunAnalysis.formatDuration((r.endEpochMs - r.startEpochMs) / 1000)}")
             appendLine("Heart rate avg/max/min: ${r.meanHeartRate.fmt0()}/${r.maxHeartRate.fmt0()}/${r.minHeartRate.fmt0()} bpm")
+            appendLine(RunHeartRate.sourceText(r, d.samples, watchMarkedInTable = merged && hrTable?.contains(RunHeartRate.WATCH_MARK_LEGEND) == true))
             appendLine("Cadence avg/max: ${r.meanCadence.fmt0()}/${r.maxCadence.fmt0()} spm · Steps: ${r.stepCount ?: "–"}")
             appendLine("Speed max: ${r.maxSpeed?.let { "%.1f km/h".format(it * 3.6f) } ?: "–"}")
             appendLine("Elevation gain: ${r.altitudeGain.fmt0()} m · Altitude range: ${r.minAltitude.fmt0()}–${r.maxAltitude.fmt0()} m")
@@ -358,6 +363,8 @@ class PromptRenderer(
                 else -> "Samsung Health"
             }
             appendLine("Data source: $sourceLabel")
+            weather?.let { appendLine(); appendLine(it) }
+            RunNotes.promptText(RunNotes.get(context, r.id))?.let { appendLine(); appendLine(it) }
 
             val breakdown = RunAnalysis.breakdown(d.samples, d.route, r.distanceM)
             val splits = breakdown.splits
@@ -411,6 +418,7 @@ class PromptRenderer(
             HrZones.timeInZones(d.samples, AthleteProfile.load(context).activeCustomZones, maxHr)
                 ?.let { appendLine(); appendLine(it) }
             drift(d.samples, r.distanceM)?.let { appendLine(); appendLine(it) }
+            hrTable?.let { appendLine(); appendLine(it) }
         }.trimEnd()
     }
 
@@ -438,7 +446,7 @@ class PromptRenderer(
             {{athlete}} – max/resting HR, notes and goals from Settings
             {{language}} – reply language from Settings
             {{today}} – today's date
-            {{run}} – the selected run: metrics, km splits (pace, HR, cadence, climb), pauses, HR zones, pace:HR drift
+            {{run}} – the selected run: metrics, heart-rate source (watch or chest strap), the weather during the run and your notes for it, km splits (pace, HR, cadence, climb), pauses, HR zones, pace:HR drift, heart rate over time (every 1–20 s; weather and the heart-rate table can be switched off on the Analyze tab)
             {{recent_runs}} – one line per run, last 28 days, with pauses and rest days, then other training (strength, hikes, rides) ({{recent_runs:56}} = 56 days)
             {{weekly_summary}} – weekly totals (runs and walks apart), minutes per HR zone and load, last 12 weeks ({{weekly_summary:24}} = 24 weeks)
             {{recovery}} – sleep score and stages, energy score and resting HR per day, last 14 days ({{recovery:28}} = 28 days)

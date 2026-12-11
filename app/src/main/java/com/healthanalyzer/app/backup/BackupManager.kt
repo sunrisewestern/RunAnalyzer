@@ -78,6 +78,7 @@ data class WebDavSettings(val url: String = "", val user: String = "", val passw
  *    (athlete profile, baseline, Garmin connection incl. its key, WebDAV, AI settings).
  *  - data: `runs.jsonl`, `run_details.jsonl`, `analyses.jsonl`, `chats.jsonl`, `chat_messages.jsonl`,
  *    `plan_workouts.jsonl` (training plan; absent in backups made before the calendar existed),
+ *    `run_notes.jsonl` (the athlete's notes per run for analyses; absent in older backups),
  *    `other_workouts.jsonl` (workouts that aren't runs, with their Health Connect exercises; absent in older backups).
  * The zip is optionally encrypted with [BackupCrypto] (required for config).
  */
@@ -185,6 +186,8 @@ class BackupManager(private val context: Context) {
         table(MESSAGES, "chat messages", Int.MAX_VALUE) { _, o -> if (o == 0) messages else emptyList() }
         val plan = aiDao.allPlanWorkouts()
         table(PLAN, "planned workouts", Int.MAX_VALUE) { _, o -> if (o == 0) plan else emptyList() }
+        val notes = com.healthanalyzer.app.ai.RunNotes.entries(context)
+        table(RUN_NOTES, "run notes", Int.MAX_VALUE) { _, o -> if (o == 0) notes else emptyList() }
         counts.remove("run details")
         return counts
     }
@@ -281,6 +284,12 @@ class BackupManager(private val context: Context) {
             aiDao.deleteAllPlanWorkouts()
             readLines(z, PLAN, 500, com.healthanalyzer.app.ai.PlanWorkoutEntity::class.java) { b, _ -> aiDao.upsertPlanWorkouts(b) }
         }
+        // Older backups have no run notes; the notes on this phone are then kept.
+        if (z.getEntry(RUN_NOTES) != null) {
+            val notes = mutableListOf<com.healthanalyzer.app.ai.RunNotes.Entry>()
+            readLines(z, RUN_NOTES, 500, com.healthanalyzer.app.ai.RunNotes.Entry::class.java) { b, _ -> notes += b }
+            com.healthanalyzer.app.ai.RunNotes.replaceAll(context, notes)
+        }
         // Match the Garmin "downloaded" record to the restored runs, so the next sync only fetches what's missing.
         app.garmin.rebuildSyncMarker(app.repository)
     }
@@ -350,6 +359,7 @@ class BackupManager(private val context: Context) {
         private const val CHATS = "chats.jsonl"
         private const val MESSAGES = "chat_messages.jsonl"
         private const val PLAN = "plan_workouts.jsonl"
+        private const val RUN_NOTES = "run_notes.jsonl"
         private const val STRAP = "strap_recordings.jsonl"
         private const val OTHER = "other_workouts.jsonl"
 

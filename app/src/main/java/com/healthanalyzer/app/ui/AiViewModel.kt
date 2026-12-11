@@ -155,6 +155,41 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
         _compareHr.value = use
     }
 
+    private val _runWeather = MutableStateFlow(com.healthanalyzer.app.ai.RunPromptOptions.weather(app))
+
+    /** Whether {{run}} looks up and includes the weather during the run. */
+    val runWeather: StateFlow<Boolean> = _runWeather.asStateFlow()
+
+    fun setRunWeather(on: Boolean) {
+        com.healthanalyzer.app.ai.RunPromptOptions.setWeather(getApplication(), on)
+        _runWeather.value = on
+    }
+
+    private val _hrTable = MutableStateFlow(com.healthanalyzer.app.ai.RunPromptOptions.hrTable(app))
+
+    /** Whether {{run}} includes the heart-rate-over-time table. */
+    val hrTable: StateFlow<Boolean> = _hrTable.asStateFlow()
+
+    fun setHrTable(on: Boolean) {
+        com.healthanalyzer.app.ai.RunPromptOptions.setHrTable(getApplication(), on)
+        _hrTable.value = on
+    }
+
+    private val _runNotes = MutableStateFlow(com.healthanalyzer.app.ai.RunNotes.all(app))
+
+    /** The athlete's notes per run id, sent with analyses of that run. */
+    val runNotes: StateFlow<Map<String, String>> = _runNotes.asStateFlow()
+
+    fun setRunNotes(runId: String, text: String) {
+        com.healthanalyzer.app.ai.RunNotes.set(getApplication(), runId, text)
+        _runNotes.update { if (text.isBlank()) it - runId else it + (runId to text) }
+    }
+
+    /** Re-reads the notes, e.g. after a data backup was restored. */
+    fun reloadRunNotes() {
+        _runNotes.value = com.healthanalyzer.app.ai.RunNotes.all(getApplication())
+    }
+
     private val _importing = MutableStateFlow(false)
     val importing: StateFlow<Boolean> = _importing.asStateFlow()
 
@@ -1204,6 +1239,8 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
         _useBaseline.value = Baseline.useInAnalyses(app)
         _usePlan.value = com.healthanalyzer.app.ai.PlanContext.useInAnalyses(app)
         _compareHr.value = com.healthanalyzer.app.ai.HeartRateCompareContext.useInAnalyses(app)
+        _runWeather.value = com.healthanalyzer.app.ai.RunPromptOptions.weather(app)
+        _hrTable.value = com.healthanalyzer.app.ai.RunPromptOptions.hrTable(app)
         _themeConfig.value = ThemeConfig.load(app)
         _planInfo.value = com.healthanalyzer.app.ai.PlanInfo.load(app)
         _recapSettings.value = com.healthanalyzer.app.ai.RecapSettings.load(app)

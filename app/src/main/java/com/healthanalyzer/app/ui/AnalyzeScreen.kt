@@ -28,6 +28,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -84,6 +85,9 @@ private fun AnalyzePane(vm: AiViewModel, onOpenSettings: () -> Unit) {
     val useBaseline by vm.useBaseline.collectAsStateWithLifecycle()
     val usePlan by vm.usePlan.collectAsStateWithLifecycle()
     val compareHr by vm.compareHr.collectAsStateWithLifecycle()
+    val runNotes by vm.runNotes.collectAsStateWithLifecycle()
+    val runWeather by vm.runWeather.collectAsStateWithLifecycle()
+    val hrTable by vm.hrTable.collectAsStateWithLifecycle()
     val planWorkouts by vm.planWorkouts.collectAsStateWithLifecycle()
     var showPrompt by rememberSaveable { mutableStateOf(false) }
     var resultExpanded by rememberSaveable { mutableStateOf(true) }
@@ -116,6 +120,9 @@ private fun AnalyzePane(vm: AiViewModel, onOpenSettings: () -> Unit) {
     val prompt = prompts.firstOrNull { it.id == state.promptId } ?: prompts.firstOrNull()
     val usesRun = prompt?.let { "{{run}}" in it.userTemplate || "{{run}}" in it.systemPrompt } == true
     val run = runs.firstOrNull { it.id == state.runId }
+    // The run start() analyzes: the picked one, else the latest. A picked run that no longer
+    // exists has none, since start() would find no run to send it with.
+    val targetRun = run ?: runs.firstOrNull()?.takeIf { state.runId == null }
 
     LazyColumn(
         state = analyzeListState,
@@ -227,6 +234,19 @@ private fun AnalyzePane(vm: AiViewModel, onOpenSettings: () -> Unit) {
                             onSelect = { vm.selectRun(it.id) },
                             placeholder = runs.firstOrNull()?.let { "Latest: " + PromptRenderer.runLabel(it) } ?: "No runs synced",
                         )
+                        targetRun?.let { target ->
+                            androidx.compose.runtime.key(target.id) {
+                                RunNotesField(
+                                    runId = target.id,
+                                    saved = runNotes[target.id].orEmpty(),
+                                    onChange = {
+                                        vm.setRunNotes(target.id, it)
+                                        // Notes typed for "latest" pin that run, so a sync can't swap it.
+                                        if (state.runId == null) vm.selectRun(target.id)
+                                    },
+                                )
+                            }
+                        }
                     }
 
                     val includesBaseline = prompt?.let { "{{baseline}}" in it.userTemplate || "{{baseline}}" in it.systemPrompt } == true
@@ -312,6 +332,17 @@ private fun AnalyzePane(vm: AiViewModel, onOpenSettings: () -> Unit) {
                             enabled = usesRun && prompt?.savesBaseline != true,
                             strapName = run?.heartRateSource.orEmpty(),
                             onCheckedChange = vm::setCompareHr,
+                        )
+                    }
+
+                    if (usesRun) {
+                        RunPromptOptionsSection(
+                            weather = runWeather,
+                            hrTable = hrTable,
+                            runHasGps = targetRun?.let { it.routePointCount > 0 },
+                            enabled = prompt?.savesBaseline != true,
+                            onWeatherChange = vm::setRunWeather,
+                            onHrTableChange = vm::setHrTable,
                         )
                     }
 
@@ -759,6 +790,104 @@ private fun PromptBlock(system: String, user: String) {
             }
             Text("User Message Template", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
             Text(user, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/**
+ * The athlete's notes for the run being analyzed, sent with the prompt as their own words. Kept
+ * per run: [saved] is what was typed for [runId] before, and every change goes to [onChange].
+ */
+@Composable
+internal fun RunNotesField(runId: String, saved: String, onChange: (String) -> Unit) {
+    var text by rememberSaveable(runId) { mutableStateOf(saved) }
+    OutlinedTextField(
+        value = text,
+        onValueChange = {
+            text = it
+            onChange(it)
+        },
+        label = { Text("Notes for this run (optional)") },
+        placeholder = { Text("Weather, clothing, shoes, how you felt, fueling, other workouts that day…") },
+        supportingText = { Text("Sent to the AI as your own notes. Kept with this run, so a re-analysis sends them again.") },
+        minLines = 2,
+        maxLines = 6,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().testTag("run_notes_field"),
+    )
+}
+
+/**
+ * Analyze tab switches for the optional parts of {{run}}: the weather during the run and the
+ * heart-rate-over-time table. [runHasGps]: null when there is no run to analyze.
+ */
+@Composable
+internal fun RunPromptOptionsSection(
+    weather: Boolean,
+    hrTable: Boolean,
+    runHasGps: Boolean?,
+    enabled: Boolean,
+    onWeatherChange: (Boolean) -> Unit,
+    onHrTableChange: (Boolean) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        AnalyzeOptionSwitch(
+            title = "Weather During the Run",
+            subtitle = if (runHasGps == false) "This run has no GPS, so there is no place to look up"
+            else "Looks up the run's start point (rounded to ~1 km) and time on Open-Meteo",
+            checked = weather,
+            enabled = enabled,
+            tag = "run_weather_switch",
+            onCheckedChange = onWeatherChange,
+        )
+        AnalyzeOptionSwitch(
+            title = "Heart Rate Over Time",
+            subtitle = "Heart rate, pace and distance every 1–20 s, up to ${com.healthanalyzer.app.ai.RunHeartRate.MAX_ROWS} rows (about 5–11k tokens)",
+            checked = hrTable,
+            enabled = enabled,
+            tag = "hr_table_switch",
+            onCheckedChange = onHrTableChange,
+        )
+    }
+}
+
+/** A switch row on the Analyze tab's configuration card. */
+@Composable
+private fun AnalyzeOptionSwitch(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    tag: String,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Text(
+                    if (enabled) subtitle else "Not used when building the baseline",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = checked && enabled,
+                onCheckedChange = onCheckedChange,
+                enabled = enabled,
+                modifier = Modifier.testTag(tag),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.primary,
+                    checkedTrackColor = MaterialTheme.colorScheme.primaryContainer,
+                ),
+            )
         }
     }
 }

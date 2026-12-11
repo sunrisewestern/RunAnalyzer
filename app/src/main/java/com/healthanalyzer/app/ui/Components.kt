@@ -542,7 +542,7 @@ data class PlaceholderItem(
 
 val PROMPT_PLACEHOLDERS = listOf(
     PlaceholderItem("athlete", "{{athlete}}", "Max/resting HR, notes and goals from Settings"),
-    PlaceholderItem("run", "{{run}}", "Target workout run: metrics, km splits, HR zones, drift"),
+    PlaceholderItem("run", "{{run}}", "Target workout run: metrics, HR source, weather, your notes, km splits, HR zones, drift, HR over time"),
     PlaceholderItem("recent_runs", "{{recent_runs}}", "Recent sessions with pauses and rest days, last 28 days (or {{recent_runs:N}})"),
     PlaceholderItem("weekly_summary", "{{weekly_summary}}", "Weekly totals, HR-zone minutes and load, last 12 weeks (or {{weekly_summary:N}})"),
     PlaceholderItem("recovery", "{{recovery}}", "Sleep, energy score and resting HR per day, last 14 days (or {{recovery:N}})"),

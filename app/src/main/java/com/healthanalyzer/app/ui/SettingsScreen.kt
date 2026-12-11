@@ -260,6 +260,7 @@ fun SettingsScreen(vm: AiViewModel, activity: Activity, runsVm: RunsViewModel) {
                             runsVm.refreshGarminState()
                         } else {
                             vm.openChat(null)
+                            vm.reloadRunNotes()
                         }
                     },
                     onBack = { currentLayer = SettingsLayer.HUB },

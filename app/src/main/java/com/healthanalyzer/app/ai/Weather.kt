@@ -112,7 +112,7 @@ object Weather {
         return parseForecast(get(http, url.toString()), place.name)
     }
 
-    private suspend fun get(http: OkHttpClient, url: String): String = withContext(Dispatchers.IO) {
+    internal suspend fun get(http: OkHttpClient, url: String): String = withContext(Dispatchers.IO) {
         http.newCall(Request.Builder().url(url).build()).execute().use { r ->
             val body = r.body?.string().orEmpty()
             if (!r.isSuccessful) throw IOException("Weather service error ${r.code}")
