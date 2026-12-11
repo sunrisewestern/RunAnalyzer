@@ -2,7 +2,10 @@ package com.healthanalyzer.app.ai
 
 import com.healthanalyzer.app.data.DailyRecoveryEntity
 import com.healthanalyzer.app.data.HrHistogram
+import com.healthanalyzer.app.data.OtherWorkoutDetails
 import com.healthanalyzer.app.data.OtherWorkoutEntity
+import com.healthanalyzer.app.data.WorkoutDetails
+import com.healthanalyzer.app.data.WorkoutDetailsText
 import com.healthanalyzer.app.data.RunAnalysis
 import com.healthanalyzer.app.data.RunEntity
 import java.time.DayOfWeek
@@ -50,7 +53,7 @@ object TrainingLoad {
         val byWeek = runs.groupBy { monday(date(it)) }
         val allOthers = others.filter { it.durationSec >= MIN_OTHER_SEC }
         // Recorded walks join the walk columns; "other" is strength, hiking, cycling and the like.
-        val (otherWalks, shownOthers) = allOthers.partition { it.exerciseType == "WALKING" }
+        val (otherWalks, shownOthers) = allOthers.partition { OtherWorkoutDetails.shownType(it) == "WALKING" }
         val walksByWeek = otherWalks.groupBy { monday(date(it)) }
         val othersByWeek = shownOthers.groupBy { monday(date(it)) }
         val allOthersByWeek = allOthers.groupBy { monday(date(it)) }
@@ -232,22 +235,32 @@ object TrainingLoad {
         "${otherLabel(w)} ${RunAnalysis.formatDuration(w.durationSec)}",
         w.distanceM?.takeIf { it >= 100 }?.let { "%.1f km".format(it / 1000) },
         w.meanHeartRate?.let { "avg HR %.0f".format(it) },
-    ).joinToString(", ")
+    ).joinToString(", ") + (OtherWorkoutDetails.of(w)?.takeIf { it.exerciseList.isNotEmpty() }
+        ?.let { " [exercises: ${WorkoutDetailsText.exerciseNames(it)}]" } ?: "")
 
     /** Sessions shorter than this (mostly auto-detected strolls) are left out of the prompts. */
     private const val MIN_OTHER_SEC = 15 * 60L
 
-    fun otherLabel(w: OtherWorkoutEntity): String {
-        val title = w.title?.trim().orEmpty()
+    /**
+     * "Strength training (Upper Press)", "Hike", "Bike ride". Health Connect's type and title fill in
+     * when the stored workout (from Samsung Health) only says "other".
+     */
+    fun otherLabel(w: OtherWorkoutEntity, details: WorkoutDetails? = OtherWorkoutDetails.of(w)): String {
+        val title = OtherWorkoutDetails.shownTitle(w, details).orEmpty()
+        val type = OtherWorkoutDetails.shownType(w, details)
+        val titled = { name: String -> name + if (title.isNotEmpty() && !title.equals(name, ignoreCase = true)) " ($title)" else "" }
         return when {
-            w.sourceAppId.orEmpty().contains("hevy", ignoreCase = true) -> "Strength training" + if (title.isNotEmpty()) " ($title)" else ""
-            w.exerciseType == "OTHER" || w.exerciseType == "UNDEFINED" -> title.ifEmpty { "Other workout" }
-            w.exerciseType == "WALKING" -> "Walk"
-            w.exerciseType == "HIKING" -> "Hike"
-            w.exerciseType == "BIKING" -> "Bike ride"
-            else -> w.exerciseType.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() }
+            w.sourceAppId.orEmpty().contains("hevy", ignoreCase = true) -> titled("Strength training")
+            type in WorkoutDetails.VAGUE_TYPES -> title.ifEmpty { "Other workout" }
+            type == "WALKING" -> "Walk"
+            type == "HIKING" -> "Hike"
+            type == "BIKING" -> "Bike ride"
+            else -> titled(typeName(type))
         }
     }
+
+    /** STRENGTH_TRAINING -> "Strength training". */
+    fun typeName(type: String): String = type.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() }
 
     /** Seconds in each of the 5 zones from the workout's stored heart-rate histogram. */
     fun zoneSeconds(w: OtherWorkoutEntity, zones: HrZones.ZoneSet): DoubleArray? {
@@ -267,7 +280,7 @@ object TrainingLoad {
     fun otherTraining(others: List<OtherWorkoutEntity>, days: Int, since: LocalDate): String {
         val shown = others.filter { it.durationSec >= MIN_OTHER_SEC && !date(it).isBefore(since) }.sortedBy { it.startEpochMs }
         if (shown.isEmpty()) return ""
-        val (walks, rest) = shown.partition { it.exerciseType == "WALKING" }
+        val (walks, rest) = shown.partition { OtherWorkoutDetails.shownType(it) == "WALKING" }
         return buildString {
             appendLine("Other training in the last $days days (not runs; sessions under 15 minutes left out):")
             if (walks.isNotEmpty()) {
@@ -280,12 +293,21 @@ object TrainingLoad {
                     ),
                 )
             }
+            val details = rest.associate { it.id to OtherWorkoutDetails.of(it) }
+            if (details.values.any { it?.exerciseList.orEmpty().isNotEmpty() }) {
+                appendLine(
+                    "An \"exercises\" line under a session lists what the app that recorded it logged: each exercise " +
+                        "with its sets as weight × reps (\"3 sets of 64.6 kg × 8\" = three such sets; \"× 12\" = no weight given). " +
+                        "Use it to tell which muscles were trained (e.g. upper body or legs).",
+                )
+            }
             if (rest.isNotEmpty()) appendLine("date | type | time | km | avg HR | max HR | kcal")
             rest.forEach { w ->
+                val d = details[w.id]
                 appendLine(
                     listOf(
                         localStart(w).format(DATE_TIME),
-                        otherLabel(w),
+                        otherLabel(w, d),
                         RunAnalysis.formatDuration(w.durationSec),
                         w.distanceM?.takeIf { it >= 100 }?.let { "%.1f".format(it / 1000) } ?: "–",
                         w.meanHeartRate.fmt0(),
@@ -293,6 +315,13 @@ object TrainingLoad {
                         w.calories?.takeIf { it > 0 }.fmt0(),
                     ).joinToString(" | "),
                 )
+                if (d == null) return@forEach
+                val from = d.appLabel?.let { " (from $it)" }.orEmpty()
+                if (d.exerciseList.isNotEmpty()) {
+                    appendLine("  exercises$from: ${WorkoutDetailsText.exercisesLine(d)}")
+                }
+                d.laps?.let { appendLine("  laps$from: $it") }
+                WorkoutDetailsText.otherNotes(d)?.let { appendLine("  notes$from: $it") }
             }
         }.trimEnd()
     }

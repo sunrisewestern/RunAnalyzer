@@ -32,6 +32,7 @@ import com.healthanalyzer.app.data.RoutePoint
 import com.healthanalyzer.app.data.RunEntity
 import com.healthanalyzer.app.data.SOURCE_HEALTH_CONNECT
 import com.healthanalyzer.app.data.Sample
+import com.healthanalyzer.app.data.WorkoutDetails
 import com.healthanalyzer.app.samsung.SyncedRun
 import java.time.Duration
 import java.time.Instant
@@ -183,8 +184,35 @@ class HealthConnectSource(context: Context) {
         )
     }
 
-    /** Reads the totals and heart rate of a [session] that is not a run. */
-    suspend fun loadOtherWorkout(session: ExerciseSessionRecord, granted: Set<String>): OtherWorkoutEntity {
+    /**
+     * The name of the app that wrote a record, as the phone shows it (e.g. "Lift Tracker"); null
+     * when it isn't installed or not visible to this app. The manifest's <queries> make apps that
+     * use Health Connect visible.
+     */
+    fun appName(packageName: String): String? {
+        if (packageName.isBlank()) return null
+        if (packageName in appNames) return appNames[packageName]
+        val pm = appContext.packageManager
+        val name = runCatching {
+            val info = if (Build.VERSION.SDK_INT >= 33) {
+                pm.getApplicationInfo(packageName, android.content.pm.PackageManager.ApplicationInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION") pm.getApplicationInfo(packageName, 0)
+            }
+            pm.getApplicationLabel(info).toString().trim()
+        }.getOrNull()?.takeIf { it.isNotEmpty() && it != packageName }
+        appNames[packageName] = name
+        return name
+    }
+
+    private val appNames = mutableMapOf<String, String?>()
+
+    /** Title, notes and exercises of a [session] that is not a run (see [HealthConnectMapping.details]). */
+    fun details(session: ExerciseSessionRecord): WorkoutDetails =
+        HealthConnectMapping.details(session, appName(session.metadata.dataOrigin.packageName))
+
+    /** Reads the totals and heart rate of a [session] that is not a run; [details] are stored with it. */
+    suspend fun loadOtherWorkout(session: ExerciseSessionRecord, granted: Set<String>, details: WorkoutDetails? = null): OtherWorkoutEntity {
         val hr = heartRate(session, granted)
         val totals = totals(TimeRangeFilter.between(session.startTime, session.endTime), granted)
         val hrValues = hr.map { it.second }
@@ -203,6 +231,7 @@ class HealthConnectSource(context: Context) {
             altitudeGain = totals.elevationGainM,
             sourceAppId = session.metadata.dataOrigin.packageName,
             hrSeconds = HrHistogram.encode(hr),
+            detailsJson = details?.encode(),
         )
     }
 

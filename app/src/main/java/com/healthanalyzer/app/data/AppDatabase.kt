@@ -102,6 +102,26 @@ interface RunDao {
     @Query("DELETE FROM other_workouts WHERE id IN (:ids)")
     suspend fun deleteOtherWorkouts(ids: List<String>)
 
+    /** Workouts starting in [fromMs]..[toMs] with Health Connect detail (title, notes, exercises) attached. */
+    @Query("SELECT * FROM other_workouts WHERE detailsJson IS NOT NULL AND startEpochMs BETWEEN :fromMs AND :toMs")
+    suspend fun otherWorkoutsWithDetailsBetween(fromMs: Long, toMs: Long): List<OtherWorkoutEntity>
+
+    @Query("SELECT * FROM other_workouts WHERE id = :id")
+    suspend fun otherWorkout(id: String): OtherWorkoutEntity?
+
+    /** Removes [deleteIds] and stores [workouts] together, so a failure between them loses nothing. */
+    @Transaction
+    suspend fun replaceOtherWorkouts(deleteIds: List<String>, workouts: List<OtherWorkoutEntity>) {
+        deleteIds.chunked(500).forEach { deleteOtherWorkouts(it) }
+        workouts.chunked(200).forEach { upsertOtherWorkouts(it) }
+    }
+
+    @Query("SELECT * FROM other_workouts WHERE durationSec >= :minDurationSec ORDER BY startEpochMs")
+    fun observeOtherWorkouts(minDurationSec: Long): Flow<List<OtherWorkoutEntity>>
+
+    @Query("SELECT * FROM other_workouts ORDER BY id LIMIT :limit OFFSET :offset")
+    suspend fun otherWorkoutsPage(limit: Int, offset: Int): List<OtherWorkoutEntity>
+
     @Upsert
     suspend fun upsertOtherWorkouts(workouts: List<OtherWorkoutEntity>)
 
@@ -141,7 +161,7 @@ interface RunDao {
         RunEntity::class, RunDetailEntity::class, DailyRecoveryEntity::class, OtherWorkoutEntity::class,
         StrapRecordingEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -203,9 +223,16 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** v7: Health Connect detail of other workouts (title, notes, exercises with sets). */
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE other_workouts ADD COLUMN detailsJson TEXT")
+            }
+        }
+
         fun create(context: Context): AppDatabase =
             Room.databaseBuilder(context, AppDatabase::class.java, "health_analyzer.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                 .build()
     }
 }

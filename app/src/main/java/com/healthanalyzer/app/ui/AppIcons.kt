@@ -131,6 +131,30 @@ object AppIcons {
         }
     }
 
+    /** Dumbbell: strength training and other workouts that aren't runs. */
+    @Composable
+    fun Dumbbell(
+        modifier: Modifier = Modifier.size(24.dp),
+        tint: Color = LocalContentColor.current,
+        strokeWidth: Dp = 2.dp,
+    ) {
+        Canvas(modifier = modifier) {
+            val sw = strokeWidth.toPx()
+            val w = size.width
+            val h = size.height
+            val corner = CornerRadius(w * 0.04f)
+            // Bar
+            drawLine(tint, Offset(w * 0.12f, h * 0.5f), Offset(w * 0.88f, h * 0.5f), strokeWidth = sw, cap = StrokeCap.Round)
+            // Plates: a tall inner and a short outer one on each side
+            listOf(0.22f, 0.70f).forEach { x ->
+                drawRoundRect(tint, topLeft = Offset(w * x, h * 0.26f), size = Size(w * 0.08f, h * 0.48f), cornerRadius = corner)
+            }
+            listOf(0.14f, 0.78f).forEach { x ->
+                drawRoundRect(tint, topLeft = Offset(w * x, h * 0.34f), size = Size(w * 0.08f, h * 0.32f), cornerRadius = corner)
+            }
+        }
+    }
+
     @Composable
     fun Sparkles(
         modifier: Modifier = Modifier.size(24.dp),

@@ -44,6 +44,14 @@
 
     <queries>
         <package android:name="com.google.android.apps.healthdata" />
+        <!-- Apps that write to Health Connect, so a workout can name the app it came from. -->
+        <intent>
+            <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
+            <category android:name="android.intent.category.HEALTH_PERMISSIONS" />
+        </intent>
     </queries>
 
     <application

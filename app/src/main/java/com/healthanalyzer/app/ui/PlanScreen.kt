@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -90,6 +91,7 @@ private fun runKm(r: RunEntity) = (r.distanceM ?: 0f) / 1000.0
 fun PlanScreen(vm: AiViewModel, onOpenSettings: () -> Unit) {
     val workouts by vm.planWorkouts.collectAsStateWithLifecycle()
     val runs by vm.runs.collectAsStateWithLifecycle()
+    val others by vm.otherWorkouts.collectAsStateWithLifecycle()
     val state by vm.plan.collectAsStateWithLifecycle()
     val info by vm.planInfo.collectAsStateWithLifecycle()
     val rawProviders by vm.providers.collectAsStateWithLifecycle()
@@ -110,6 +112,7 @@ fun PlanScreen(vm: AiViewModel, onOpenSettings: () -> Unit) {
 
     val planByDate = remember(workouts) { workouts.groupBy { it.date } }
     val runsByDate = remember(runs) { runs.groupBy { PromptRenderer.localStart(it).toLocalDate() } }
+    val othersByDate = remember(others) { others.groupBy { OtherWorkoutText.localStart(it).toLocalDate() } }
     val hasUpcoming = remember(workouts, today) { workouts.any { it.date >= today.toString() } }
     val recapSettings by vm.recapSettings.collectAsStateWithLifecycle()
     val recap by vm.recap.collectAsStateWithLifecycle()
@@ -232,6 +235,7 @@ fun PlanScreen(vm: AiViewModel, onOpenSettings: () -> Unit) {
                             selected = date == selected,
                             planned = planByDate[date.toString()].orEmpty(),
                             runs = runsByDate[date].orEmpty(),
+                            otherWorkouts = othersByDate[date].orEmpty().size,
                             onClick = { select(date) },
                             modifier = Modifier.weight(1f),
                         )
@@ -285,7 +289,8 @@ fun PlanScreen(vm: AiViewModel, onOpenSettings: () -> Unit) {
 
             val planned = planByDate[selected.toString()].orEmpty()
             val done = runsByDate[selected].orEmpty().sortedBy { it.startEpochMs }
-            if (planned.isEmpty() && done.isEmpty()) {
+            val otherDone = othersByDate[selected].orEmpty()
+            if (planned.isEmpty() && done.isEmpty() && otherDone.isEmpty()) {
                 Text(
                     when {
                         workouts.isEmpty() -> "No plan yet. Tap Create plan and your AI coach builds one from your runs, profile and baseline."
@@ -297,9 +302,12 @@ fun PlanScreen(vm: AiViewModel, onOpenSettings: () -> Unit) {
                 )
             }
             planned.forEach { w ->
-                WorkoutRow(w, done = done.isNotEmpty(), missed = done.isEmpty() && selected.isBefore(today), onDelete = { vm.deletePlanWorkout(w.id) })
+                // Cross training is done by a recorded strength session, hike or ride as well as by a run.
+                val did = done.isNotEmpty() || (w.workoutType == WorkoutType.CROSS && otherDone.isNotEmpty())
+                WorkoutRow(w, done = did, missed = !did && selected.isBefore(today), onDelete = { vm.deletePlanWorkout(w.id) })
             }
             done.forEach { r -> RunRow(r) }
+            otherDone.forEach { w -> OtherWorkoutRow(w) }
         }
 
         // Weekly progression: done vs planned per week.
@@ -490,6 +498,7 @@ private fun DayCell(
     selected: Boolean,
     planned: List<PlanWorkoutEntity>,
     runs: List<RunEntity>,
+    otherWorkouts: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -507,25 +516,39 @@ private fun DayCell(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Box(
-            Modifier.size(22.dp).clip(CircleShape).background(if (isToday) scheme.primary else Color.Transparent),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                date.dayOfMonth.toString(),
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = if (isToday || selected) FontWeight.Bold else FontWeight.Normal,
-                color = if (isToday) scheme.onPrimary else scheme.onSurface,
-            )
+        Box {
+            Box(
+                Modifier.size(22.dp).clip(CircleShape).background(if (isToday) scheme.primary else Color.Transparent),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    date.dayOfMonth.toString(),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (isToday || selected) FontWeight.Bold else FontWeight.Normal,
+                    color = if (isToday) scheme.onPrimary else scheme.onSurface,
+                )
+            }
+            // A strength session, hike or ride that day: a dot beside the date, taking no height.
+            if (otherWorkouts > 0) {
+                Box(
+                    Modifier.align(Alignment.TopEnd).offset(x = 5.dp).size(6.dp).clip(CircleShape)
+                        .background(WorkoutType.CROSS.color()),
+                )
+            }
         }
         val doneKm = runs.sumOf { runKm(it) }
         val workout = planned.firstOrNull()
         if (workout != null) {
-            // Filled = to do or done (✓); faded = a past day with no run.
-            val missed = isPast && runs.isEmpty()
+            // Filled = to do or done (✓); faded = a past day with nothing done.
+            val crossDone = workout.workoutType == WorkoutType.CROSS && otherWorkouts > 0
+            val missed = isPast && runs.isEmpty() && !crossDone
             val label = workout.distanceKm?.let { km(it.toDouble()) } ?: workout.workoutType.short
             Chip(
-                text = if (runs.isNotEmpty()) "✓ ${km(doneKm)}" else label,
+                text = when {
+                    runs.isNotEmpty() -> "✓ ${km(doneKm)}"
+                    crossDone -> "✓ ${workout.workoutType.short}"
+                    else -> label
+                },
                 background = workout.workoutType.color().copy(alpha = if (missed) 0.3f else 1f),
                 content = Color.White,
             )

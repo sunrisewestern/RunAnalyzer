@@ -326,6 +326,7 @@ class RunsViewModel(app: Application) : AndroidViewModel(app) {
             val parts = buildList {
                 add("Health Connect: ${r.runs} run(s) and ${r.workouts} other workout(s) stored")
                 if (r.duplicates > 0) add("${r.duplicates} already here from another source")
+                if (r.detailed > 0) add("exercises or notes added to ${r.detailed} workout(s)")
                 if (r.recoveryDays > 0) add("${r.recoveryDays} day(s) of sleep / resting HR")
             }
             _state.update { it.copy(message = parts.joinToString(" · ")) }

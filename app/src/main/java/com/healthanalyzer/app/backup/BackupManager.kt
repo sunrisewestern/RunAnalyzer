@@ -77,7 +77,8 @@ data class WebDavSettings(val url: String = "", val user: String = "", val passw
  *    password-encrypted for that reason), prompt templates, and the app's preference files
  *    (athlete profile, baseline, Garmin connection incl. its key, WebDAV, AI settings).
  *  - data: `runs.jsonl`, `run_details.jsonl`, `analyses.jsonl`, `chats.jsonl`, `chat_messages.jsonl`,
- *    `plan_workouts.jsonl` (training plan; absent in backups made before the calendar existed).
+ *    `plan_workouts.jsonl` (training plan; absent in backups made before the calendar existed),
+ *    `other_workouts.jsonl` (workouts that aren't runs, with their Health Connect exercises; absent in older backups).
  * The zip is optionally encrypted with [BackupCrypto] (required for config).
  */
 class BackupManager(private val context: Context) {
@@ -174,6 +175,8 @@ class BackupManager(private val context: Context) {
         // A strap recording is deleted from the strap once downloaded, so this copy is the only one.
         // Small pages: a long 1 s recording is tens of KB, and a query must fit SQLite's 2 MB window.
         table(STRAP, "strap recordings", 20) { l, o -> runDao.strapRecordingsPage(l, o) }
+        // Health Connect keeps only 30 days for a new install, so this copy keeps older exercise lists.
+        table(OTHER, "other workouts", 200) { l, o -> runDao.otherWorkoutsPage(l, o) }
         val analyses = aiDao.allAnalyses()
         table(ANALYSES, "AI analyses", Int.MAX_VALUE) { _, o -> if (o == 0) analyses else emptyList() }
         val chats = aiDao.allChats()
@@ -256,7 +259,16 @@ class BackupManager(private val context: Context) {
             if (z.getEntry(STRAP) != null) {
                 readLines(z, STRAP, 200, com.healthanalyzer.app.data.StrapRecordingEntity::class.java) { batch, _ -> runDao.upsertStrapRecordings(batch) }
             }
+            // Older backups have none; the other workouts on this phone are then kept.
+            if (z.getEntry(OTHER) != null) {
+                runDao.deleteAllOtherWorkouts()
+                readLines(z, OTHER, 200, com.healthanalyzer.app.data.OtherWorkoutEntity::class.java) { batch, n ->
+                    runDao.upsertOtherWorkouts(batch); progress("Restoring other workouts… $n")
+                }
+            }
         }
+        // The backup lacks what Health Connect recorded after it was made: the next sync reads all again.
+        app.repository.forgetHealthConnectSync()
         aiDao.deleteAllChatMessages(); aiDao.deleteAllChats(); aiDao.deleteAllAnalyses()
         readLines(z, ANALYSES, 200, AnalysisEntity::class.java) { b, _ -> aiDao.upsertAnalyses(b) }
         // Chats saved before the plan option existed keep its default (on), not Gson's false.
@@ -339,6 +351,7 @@ class BackupManager(private val context: Context) {
         private const val MESSAGES = "chat_messages.jsonl"
         private const val PLAN = "plan_workouts.jsonl"
         private const val STRAP = "strap_recordings.jsonl"
+        private const val OTHER = "other_workouts.jsonl"
 
         /** Preference files that make up "settings". */
         val PREF_FILES = listOf("athlete_profile", "athlete_baseline", "ai_settings", "garmin_connection", WebDavSettings.PREFS)

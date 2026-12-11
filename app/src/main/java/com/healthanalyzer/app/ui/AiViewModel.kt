@@ -86,6 +86,10 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
     val runs: StateFlow<List<RunEntity>> =
         repository.observeRuns().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    /** Recorded workouts that aren't runs (strength, hikes, rides), for the Plan calendar. */
+    val otherWorkouts: StateFlow<List<com.healthanalyzer.app.data.OtherWorkoutEntity>> =
+        repository.observeOtherWorkouts().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     private val _taskModels = MutableStateFlow(com.healthanalyzer.app.ai.TaskModels.load(app))
     /** Per-task provider, model and thinking level (Settings → AI → Providers → Models per task). */
     val taskModels: StateFlow<com.healthanalyzer.app.ai.TaskModels> = _taskModels.asStateFlow()

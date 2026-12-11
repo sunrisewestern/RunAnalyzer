@@ -177,6 +177,12 @@ data class OtherWorkoutEntity(
     val sourceAppId: String?,
     /** Seconds spent at each heart rate, as "bpm:seconds,bpm:seconds"; null without heart-rate rows. */
     val hrSeconds: String?,
+    // ---- Added in schema v7 ---- //
+    /**
+     * [WorkoutDetails] as JSON: title, notes and exercises with sets from the Health Connect session
+     * of this workout, also when the workout itself was taken from Samsung Health. Null = none read.
+     */
+    val detailsJson: String? = null,
 )
 
 /** Seconds spent at each whole bpm, kept per workout so HR zones can be applied later. */

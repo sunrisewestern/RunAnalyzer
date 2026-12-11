@@ -1,6 +1,13 @@
 package com.healthanalyzer.app.healthconnect
 
+import androidx.health.connect.client.records.ExerciseSegment
+import androidx.health.connect.client.records.ExerciseSessionRecord
 import com.healthanalyzer.app.data.Sample
+import com.healthanalyzer.app.data.StrengthNotes
+import com.healthanalyzer.app.data.WorkoutDetails
+import com.healthanalyzer.app.data.WorkoutExercise
+import com.healthanalyzer.app.data.WorkoutSet
+import java.time.Duration
 import java.time.Instant
 
 /** One Health Connect sleep session, reduced to what the recovery summary needs. */
@@ -61,6 +68,81 @@ object HealthConnectMapping {
         83 -> "YOGA"
         else -> "OTHER"
     }
+
+    /**
+     * What a session that is not a run says beyond its totals: title, notes, and the exercises
+     * with their sets. Strength apps write the sets with their weights into the notes (Health
+     * Connect has no weight field on a session or segment); when the notes list no exercises,
+     * the segments give the exercise types and repetitions. [appId] is the app that wrote it.
+     */
+    fun details(
+        session: ExerciseSessionRecord,
+        appName: String?,
+        appId: String? = session.metadata.dataOrigin.packageName,
+    ): WorkoutDetails {
+        val notes = session.notes?.trim()?.takeIf { it.isNotEmpty() }
+        // Free text from another app: whatever it holds, the sync goes on (the notes are kept as they are).
+        val parsed = runCatching { StrengthNotes.parse(notes) }.getOrElse { StrengthNotes.Parsed(emptyList(), emptyList()) }
+        val exercises = parsed.exercises.ifEmpty { segmentExercises(session.segments) }
+        return WorkoutDetails(
+            recordId = session.metadata.id.takeIf { it.isNotBlank() },
+            appId = appId?.takeIf { it.isNotBlank() },
+            appName = appName?.trim()?.takeIf { it.isNotEmpty() },
+            exerciseType = typeName(session.exerciseType),
+            title = session.title?.trim()?.takeIf { it.isNotEmpty() },
+            notes = notes,
+            exercises = exercises.ifEmpty { null },
+            noteLines = parsed.otherLines.ifEmpty { null },
+            laps = session.laps.size.takeIf { it > 0 },
+        )
+    }
+
+    /**
+     * One exercise per run of segments of the same type, one set per segment: its repetitions,
+     * or its length when it has none. Rests and pauses are left out.
+     */
+    fun segmentExercises(segments: List<ExerciseSegment>): List<WorkoutExercise> {
+        val exercises = mutableListOf<Pair<Int, MutableList<WorkoutSet>>>()
+        segments.sortedBy { it.startTime }
+            .filter { it.segmentType != SEGMENT_REST && it.segmentType != SEGMENT_PAUSE }
+            .forEach { segment ->
+                val set = if (segment.repetitions > 0) {
+                    WorkoutSet(reps = segment.repetitions)
+                } else {
+                    WorkoutSet(durationSec = Duration.between(segment.startTime, segment.endTime).seconds.toInt())
+                }
+                if (exercises.isNotEmpty() && exercises.last().first == segment.segmentType) {
+                    exercises.last().second += set
+                } else {
+                    exercises += segment.segmentType to mutableListOf(set)
+                }
+            }
+        return exercises.map { (type, sets) -> WorkoutExercise(segmentName(type), sets) }
+    }
+
+    // ExerciseSegment.EXERCISE_SEGMENT_TYPE_* values that are breaks, not exercises.
+    private const val SEGMENT_PAUSE = 39
+    private const val SEGMENT_REST = 44
+
+    /** ExerciseSegment.EXERCISE_SEGMENT_TYPE_* names, indexed by value. */
+    private val SEGMENT_NAMES = listOf(
+        "Unknown", "Arm curl", "Back extension", "Ball slam", "Barbell shoulder press", "Bench press",
+        "Bench sit-up", "Biking", "Stationary biking", "Burpee", "Crunch", "Deadlift",
+        "Double-arm triceps extension", "Dumbbell curl (left arm)", "Dumbbell curl (right arm)",
+        "Dumbbell front raise", "Dumbbell lateral raise", "Dumbbell row",
+        "Dumbbell triceps extension (left arm)", "Dumbbell triceps extension (right arm)",
+        "Dumbbell triceps extension (two arms)", "Elliptical", "Forward twist", "Front raise",
+        "High-intensity interval training", "Hip thrust", "Hula hoop", "Jumping jack", "Jump rope",
+        "Kettlebell swing", "Lateral raise", "Lat pull-down", "Leg curl", "Leg extension", "Leg press",
+        "Leg raise", "Lunge", "Mountain climber", "Other workout", "Pause", "Pilates", "Plank",
+        "Pull-up", "Punch", "Rest", "Rowing machine", "Running", "Treadmill running", "Shoulder press",
+        "Single-arm triceps extension", "Sit-up", "Squat", "Stair climbing", "Stair climbing machine",
+        "Stretching", "Backstroke", "Breaststroke", "Butterfly", "Freestyle", "Mixed swimming",
+        "Open-water swimming", "Other swimming", "Pool swimming", "Upper twist", "Walking",
+        "Weightlifting", "Wheelchair", "Yoga",
+    )
+
+    fun segmentName(type: Int): String = SEGMENT_NAMES.getOrNull(type) ?: "Exercise $type"
 
     /**
      * Joins the separate heart-rate, speed, cadence and power series into one list of samples,
