@@ -302,6 +302,12 @@ fun PlanScreen(vm: AiViewModel, onOpenSettings: () -> Unit) {
             done.forEach { r -> RunRow(r) }
         }
 
+        // Weekly progression: done vs planned per week.
+        val weeklyProgress = remember(runs, workouts, today) {
+            com.healthanalyzer.app.data.WeeklyProgress.build(runs, workouts, today)
+        }
+        WeeklyProgressCard(weeklyProgress, today)
+
         // Coach's summary
         if (info.summary.isNotBlank() && hasUpcoming) {
             PlanCard {
