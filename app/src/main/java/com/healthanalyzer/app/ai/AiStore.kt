@@ -188,6 +188,13 @@ interface AiDao {
     @Query("DELETE FROM chats WHERE id = :id")
     suspend fun deleteChat(id: Long)
 
+    /** Only the provider column, so a concurrent write of other fields can't undo a pick. */
+    @Query("UPDATE chats SET providerId = :providerId WHERE id = :id")
+    suspend fun setChatProvider(id: Long, providerId: Long?)
+
+    @Query("UPDATE chats SET updatedEpochMs = :epochMs WHERE id = :id")
+    suspend fun touchChat(id: Long, epochMs: Long)
+
     @Query("SELECT * FROM chat_messages WHERE chatId = :chatId ORDER BY createdEpochMs, id")
     fun observeMessages(chatId: Long): Flow<List<ChatMessageEntity>>
 

@@ -22,13 +22,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.healthanalyzer.app.ai.AiProviderEntity
 import com.healthanalyzer.app.ai.AiTask
+import com.healthanalyzer.app.ai.ModelListSource
 import com.healthanalyzer.app.ai.TaskModel
 import com.healthanalyzer.app.ai.TaskModels
 import com.healthanalyzer.app.ai.Thinking
 import com.healthanalyzer.app.ai.ThinkingLevel
 
-/** Models listed for one saved provider, for picking a task's model ID. */
-data class ProviderModels(val loading: Boolean = false, val models: List<String> = emptyList(), val error: String? = null)
+/**
+ * Models listed for one saved provider, for picking a task's or a chat's model ID. When a fetch
+ * fails, [models] holds the fallback list ([source] says which) and [error] says why.
+ */
+data class ProviderModels(
+    val loading: Boolean = false,
+    val models: List<String> = emptyList(),
+    val error: String? = null,
+    val source: ModelListSource = ModelListSource.LIVE,
+    /** When [models] was fetched from the provider (live or cached list); null for the built-in one. */
+    val fetchedAtMs: Long? = null,
+)
 
 /** One entry of the thinking picker; [level] null = use the provider's own level. */
 private data class ThinkingChoice(val level: ThinkingLevel?)

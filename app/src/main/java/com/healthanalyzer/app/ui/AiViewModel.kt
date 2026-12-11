@@ -32,6 +32,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class AnalyzeState(
     val providerId: Long? = null,
@@ -444,7 +446,17 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
         _openChatId.value = null
     }
 
-    fun updateChat(c: com.healthanalyzer.app.ai.ChatEntity) = viewModelScope.launch { dao.upsertChat(c) }
+    /**
+     * Serializes read-then-write updates of a chat row, so a provider picked in the chat
+     * (written under this lock, which it takes before any later send) is never overwritten by
+     * an older copy of the row.
+     */
+    private val chatWrites = Mutex()
+
+    /** Saves the context choices; the provider stays whatever was last picked in the chat. */
+    fun updateChat(c: com.healthanalyzer.app.ai.ChatEntity) = viewModelScope.launch {
+        chatWrites.withLock { dao.upsertChat(c.copy(providerId = dao.getChat(c.id)?.providerId ?: c.providerId)) }
+    }
 
     fun sendChat(text: String) {
         val chat = openChat.value ?: return
@@ -463,7 +475,11 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
             )
             val fallbackTitle = if (media.any { it.isVideo }) "Video" else "Photo"
             val title = if (chat.title == "New chat") question.lineSequence().first().take(48).ifBlank { fallbackTitle } else chat.title
-            dao.upsertChat(chat.copy(title = title, updatedEpochMs = now))
+            // Re-read so a provider picked a moment ago isn't overwritten by the screen's older copy.
+            chatWrites.withLock {
+                val current = dao.getChat(chat.id) ?: chat
+                dao.upsertChat(current.copy(title = title, updatedEpochMs = now))
+            }
             reply(chat.id)
         }
     }
@@ -521,7 +537,7 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
                         model = modelLabel,
                     ),
                 )
-                dao.getChat(chatId)?.let { dao.upsertChat(it.copy(updatedEpochMs = System.currentTimeMillis())) }
+                dao.touchChat(chatId, System.currentTimeMillis())
                 _liveReply.value = null
             }
         }
@@ -1004,10 +1020,15 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
             ),
         )
         if (_analyze.value.providerId == null) select(providerId = if (form.id == 0L) id else form.id)
+        // Its URL, protocol or key may have changed: list its models afresh next time.
+        _providerModels.update { it - form.id }
         _settingsMessage.value = "Saved ${form.name}"
     }
 
-    fun deleteProvider(p: AiProviderEntity) = viewModelScope.launch { dao.deleteProvider(p) }
+    fun deleteProvider(p: AiProviderEntity) = viewModelScope.launch {
+        dao.deleteProvider(p)
+        _providerModels.update { it - p.id }
+    }
 
     fun fetchModels(form: ProviderForm) = viewModelScope.launch {
         _models.value = emptyList()
@@ -1026,20 +1047,79 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
     /** Model IDs listed for saved providers (Models per task), by provider id; kept for the session. */
     val providerModels: StateFlow<Map<Long, ProviderModels>> = _providerModels.asStateFlow()
 
-    /** Lists the models of a saved provider, using its stored key. */
+    /**
+     * Lists the models of a saved provider from its API, using its stored key. Until the answer
+     * arrives, and if listing fails, the last saved list (or the built-in one) is shown instead.
+     */
     fun fetchProviderModels(providerId: Long) {
         val p = providers.value.firstOrNull { it.id == providerId } ?: return
         if (_providerModels.value[providerId]?.loading == true) return
-        _providerModels.update { it + (providerId to ProviderModels(loading = true, models = it[providerId]?.models.orEmpty())) }
+        val app = getApplication<Application>()
+        val fallback = fallbackModels(p)
+        _providerModels.update { all ->
+            val shown = all[providerId]?.takeIf { it.models.isNotEmpty() } ?: fallback
+            all + (providerId to shown.copy(loading = true, error = null))
+        }
+        if (com.healthanalyzer.app.ai.ModelCatalog.missingKey(p)) {
+            val error = "No API key saved for ${p.name}, so its models can't be listed."
+            _providerModels.update { it + (providerId to fallback.copy(error = error)) }
+            return
+        }
         viewModelScope.launch {
             val result = try {
                 val list = LlmClients.forProtocol(p.protocol).listModels(p.toConfig())
-                ProviderModels(models = list, error = if (list.isEmpty()) "No models listed by ${p.name}." else null)
+                if (list.isEmpty()) {
+                    fallback.copy(error = "No models listed by ${p.name}.")
+                } else {
+                    val now = System.currentTimeMillis()
+                    if (providers.value.firstOrNull { it.id == providerId } == p) com.healthanalyzer.app.ai.ModelCatalog.save(app, p, list, now)
+                    ProviderModels(models = list, source = com.healthanalyzer.app.ai.ModelListSource.LIVE, fetchedAtMs = now)
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                ProviderModels(error = "Couldn't list models: ${e.message ?: e.javaClass.simpleName}")
+                fallback.copy(error = "Couldn't list models: ${e.message ?: e.javaClass.simpleName}")
+            }
+            // Edited or deleted while listing: this answer is for the old settings.
+            if (providers.value.firstOrNull { it.id == providerId } != p) {
+                _providerModels.update { it - providerId }
+                return@launch
             }
             _providerModels.update { it + (providerId to result) }
         }
+    }
+
+    /** Like [fetchProviderModels], but skips the request when this session already has the live list. */
+    fun loadProviderModels(providerId: Long) {
+        val s = _providerModels.value[providerId]
+        if (s != null && (s.loading || (s.source == com.healthanalyzer.app.ai.ModelListSource.LIVE && s.models.isNotEmpty()))) return
+        fetchProviderModels(providerId)
+    }
+
+    /** The saved list from the last fetch, else the built-in one. */
+    private fun fallbackModels(p: AiProviderEntity): ProviderModels {
+        com.healthanalyzer.app.ai.ModelCatalog.cached(getApplication(), p)?.let {
+            return ProviderModels(models = it.models, source = com.healthanalyzer.app.ai.ModelListSource.CACHED, fetchedAtMs = it.fetchedAtMs)
+        }
+        val overrides = com.healthanalyzer.app.ai.AiTask.entries.map { _taskModels.value[it] }
+            .filter { it.providerId == p.id && it.model.isNotBlank() }
+            .map { it.model }
+        return ProviderModels(
+            models = com.healthanalyzer.app.ai.ModelCatalog.builtIn(p, overrides),
+            source = com.healthanalyzer.app.ai.ModelListSource.BUILT_IN,
+        )
+    }
+
+    /**
+     * Picked in the chat: [chatId] replies with [providerId] from the next message on, and the
+     * Chat task (Settings → Models per task) takes the provider and [model] (blank = the
+     * provider's own), so new chats start on it too.
+     */
+    fun setChatModel(chatId: Long, providerId: Long, model: String) {
+        val task = com.healthanalyzer.app.ai.AiTask.CHAT
+        setTaskModel(task, _taskModels.value[task].copy(providerId = providerId, model = model.trim()))
+        // Main.immediate: the lock is taken right here, before a send tapped afterwards can take it.
+        viewModelScope.launch { chatWrites.withLock { dao.setChatProvider(chatId, providerId) } }
     }
 
     private val _test = MutableStateFlow<ProviderTestState>(ProviderTestState.Idle)
@@ -1124,6 +1204,8 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
         _planInfo.value = com.healthanalyzer.app.ai.PlanInfo.load(app)
         _recapSettings.value = com.healthanalyzer.app.ai.RecapSettings.load(app)
         _taskModels.value = com.healthanalyzer.app.ai.TaskModels.load(app)
+        // Restored providers may reuse ids for other servers.
+        _providerModels.value = emptyMap()
         _taskModels.value[com.healthanalyzer.app.ai.AiTask.ANALYSIS].providerId?.let { id -> select(providerId = id) }
         _recap.value = com.healthanalyzer.app.ai.Recap.load(app)
     }

@@ -234,7 +234,6 @@ private fun ChatConversation(vm: AiViewModel) {
     val live by vm.liveReply.collectAsStateWithLifecycle()
     val rawProviders by vm.providers.collectAsStateWithLifecycle()
     val taskModels by vm.taskModels.collectAsStateWithLifecycle()
-    val providers = rawProviders.map { taskModels.live(rawProviders).apply(com.healthanalyzer.app.ai.AiTask.CHAT, it) }
     val baseline by vm.baseline.collectAsStateWithLifecycle()
     val pending by vm.pendingMedia.collectAsStateWithLifecycle()
     val importing by vm.mediaImporting.collectAsStateWithLifecycle()
@@ -247,6 +246,8 @@ private fun ChatConversation(vm: AiViewModel) {
     val busy = live != null
     var draft by rememberSaveable(c.id) { mutableStateOf("") }
     var showContext by remember { mutableStateOf(false) }
+    var showModelPicker by remember { mutableStateOf(false) }
+    val providerModels by vm.providerModels.collectAsStateWithLifecycle()
     var confirmDeleteChat by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val provider = taskModels.providerFor(com.healthanalyzer.app.ai.AiTask.CHAT, rawProviders, c.providerId)
@@ -298,16 +299,29 @@ private fun ChatConversation(vm: AiViewModel) {
             }
             Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
                 Text(c.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    provider?.let {
-                        val thinking = if (it.thinkingLevel != com.healthanalyzer.app.ai.ThinkingLevel.DEFAULT) " · ${it.thinkingLevel.label}" else ""
-                        "${it.name} · ${it.model}$thinking"
-                    } ?: "No provider",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                // Tap to switch provider or model; applies from the next message.
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clickable(enabled = rawProviders.isNotEmpty()) { showModelPicker = true }
+                        .testTag("chat_model_chip")
+                        .semantics { contentDescription = "Change provider or model" },
+                ) {
+                    Text(
+                        provider?.let {
+                            val thinking = if (it.thinkingLevel != com.healthanalyzer.app.ai.ThinkingLevel.DEFAULT) " · ${it.thinkingLevel.label}" else ""
+                            "${it.name} · ${it.model.ifBlank { "default model" }}$thinking"
+                        } ?: "No provider",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (rawProviders.isNotEmpty()) {
+                        Text(" ▾", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
             }
             TextButton(onClick = { showContext = true }) { Text("Context") }
             TextButton(onClick = { confirmDeleteChat = true }) {
@@ -394,6 +408,23 @@ private fun ChatConversation(vm: AiViewModel) {
     }
 
     if (showContext) ContextDialog(vm, c, onDismiss = { showContext = false })
+    if (showModelPicker && rawProviders.isNotEmpty()) {
+        val chatTask = taskModels.live(rawProviders)[com.healthanalyzer.app.ai.AiTask.CHAT]
+        ChatModelPicker(
+            providers = rawProviders,
+            currentProviderId = provider?.id,
+            // The Chat task's model ID applies only on its own provider (see TaskModels.apply).
+            currentModel = if (provider != null && chatTask.providerId == provider.id) chatTask.model else "",
+            providerModels = providerModels,
+            onFetchModels = vm::loadProviderModels,
+            onRefreshModels = vm::fetchProviderModels,
+            onPick = { providerId, model ->
+                vm.setChatModel(c.id, providerId, model)
+                showModelPicker = false
+            },
+            onDismiss = { showModelPicker = false },
+        )
+    }
 }
 
 @Composable
@@ -460,12 +491,9 @@ private fun AssistantBubble(text: String, footer: String?, isError: Boolean) {
     }
 }
 
-/** Chooses the provider and what context is sent with every message of this chat. */
+/** Chooses what context is sent with every message of this chat (the model is picked in the top bar). */
 @Composable
 private fun ContextDialog(vm: AiViewModel, chat: ChatEntity, onDismiss: () -> Unit) {
-    val rawProviders by vm.providers.collectAsStateWithLifecycle()
-    val taskModels by vm.taskModels.collectAsStateWithLifecycle()
-    val providers = rawProviders.map { taskModels.live(rawProviders).apply(com.healthanalyzer.app.ai.AiTask.CHAT, it) }
     val baseline by vm.baseline.collectAsStateWithLifecycle()
     val history by vm.analyses.collectAsStateWithLifecycle()
     var c by remember(chat.id) { mutableStateOf(chat) }
@@ -477,23 +505,11 @@ private fun ContextDialog(vm: AiViewModel, chat: ChatEntity, onDismiss: () -> Un
         text = {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.heightIn(max = 520.dp)) {
                 item {
-                    Picker(
-                        label = "AI provider",
-                        selected = taskModels.providerFor(com.healthanalyzer.app.ai.AiTask.CHAT, rawProviders, c.providerId),
-                        options = providers,
-                        display = {
-                            val thinking = if (it.thinkingLevel != com.healthanalyzer.app.ai.ThinkingLevel.DEFAULT) " · ${it.thinkingLevel.label}" else ""
-                            "${it.name} (${it.model}$thinking)"
-                        },
-                        onSelect = { c = c.copy(providerId = it.id) },
-                    )
-                }
-                item {
                     Text(
-                        "Sent with every message. Changes apply from your next message.",
+                        "Sent with every message. Changes apply from your next message. To change the provider or " +
+                            "model, tap its name under the chat title.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 6.dp),
                     )
                 }
                 item { ToggleRow("Athlete profile", "Age, weight, heart rates, goals", c.includeProfile) { c = c.copy(includeProfile = it) } }
