@@ -245,7 +245,7 @@ class PromptRenderer(
         val since = LocalDate.now().minusDays(days.toLong())
         // Reach back further so the first line can say how long the break before it was.
         val runs = dao.runsSince(startOfDay(since.minusDays(60)))
-        val other = TrainingLoad.otherTraining(dao.otherWorkoutsSince(startOfDay(since)), days, since)
+        val other = TrainingLoad.otherTraining(loggedOthersSince(startOfDay(since)), days, since)
         return TrainingLoad.recentRuns(runs, days, since) + if (other.isEmpty()) "" else "\n\n$other"
     }
 
@@ -259,8 +259,12 @@ class PromptRenderer(
         val from = today.minusWeeks(weeks.toLong())
         val plan = planBetween?.invoke(from.toString(), today.plusDays(14).toString()).orEmpty()
         if (plan.isEmpty()) return "(no training plan saved)"
-        return TrainingLoad.planReview(plan, dao.runsSince(startOfDay(from)), weeks, PlanInfo.load(context).goal, today, dao.otherWorkoutsSince(startOfDay(from)))
+        return TrainingLoad.planReview(plan, dao.runsSince(startOfDay(from)), weeks, PlanInfo.load(context).goal, today, loggedOthersSince(startOfDay(from)))
     }
+
+    /** Other workouts since [sinceEpochMs] that were logged with notes or exercises; the rest aren't training. */
+    private suspend fun loggedOthersSince(sinceEpochMs: Long) =
+        com.healthanalyzer.app.data.OtherWorkoutDetails.loggedOnly(dao.otherWorkoutsSince(sinceEpochMs))
 
     private fun startOfDay(d: LocalDate) = d.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
 
@@ -310,7 +314,7 @@ class PromptRenderer(
         val zoneSeconds = if (zones == null) emptyMap() else runs.mapNotNull { r ->
             zoneSeconds(r, zones)?.let { r.id to it }
         }.toMap()
-        return TrainingLoad.weekly(runs, weeks, zones, zoneSeconds, others = dao.otherWorkoutsSince(startOfDay(start)))
+        return TrainingLoad.weekly(runs, weeks, zones, zoneSeconds, others = loggedOthersSince(startOfDay(start)))
     }
 
     private suspend fun zoneSeconds(r: RunEntity, zones: HrZones.ZoneSet): DoubleArray? {

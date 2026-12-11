@@ -169,6 +169,29 @@ interface AiDao {
 
     @Query("DELETE FROM plan_workouts WHERE id = :id") suspend fun deletePlanWorkout(id: Long)
 
+    @Query("SELECT * FROM plan_workouts WHERE id = :id") suspend fun planWorkout(id: Long): PlanWorkoutEntity?
+    @Insert suspend fun insertPlanWorkout(w: PlanWorkoutEntity): Long
+
+    /** Changes a stored workout; one that was removed meanwhile (a new plan) stays removed. */
+    @androidx.room.Update suspend fun updatePlanWorkout(w: PlanWorkoutEntity): Int
+
+    @Query("UPDATE plan_workouts SET date = :date WHERE id = :id") suspend fun setPlanDate(id: Long, date: String)
+
+    @Query("UPDATE plan_workouts SET date = :toDate WHERE date = :fromDate AND id != :exceptId")
+    suspend fun movePlanDay(fromDate: String, toDate: String, exceptId: Long)
+
+    /**
+     * Moves workout [id] to [to] (ISO date); with [swap], whatever is planned on [to] goes to its
+     * old day. Reads the stored row, so a plan rewritten meanwhile is left alone.
+     */
+    @androidx.room.Transaction
+    suspend fun movePlanWorkout(id: Long, to: String, swap: Boolean) {
+        val from = planWorkout(id)?.date ?: return
+        if (from == to) return
+        if (swap) movePlanDay(fromDate = to, toDate = from, exceptId = id)
+        setPlanDate(id, to)
+    }
+
     /** [from] and [to] are ISO dates, inclusive. */
     @Query("SELECT * FROM plan_workouts WHERE date >= :from AND date <= :to ORDER BY date, id")
     suspend fun planBetween(from: String, to: String): List<PlanWorkoutEntity>

@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,11 +51,11 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.healthanalyzer.app.ai.AiProviderEntity
 import com.healthanalyzer.app.ai.PlanInfo
+import com.healthanalyzer.app.ai.PlanProgress
 import com.healthanalyzer.app.ai.PlanWorkoutEntity
 import com.healthanalyzer.app.ai.PromptRenderer
 import com.healthanalyzer.app.ai.TrainingPlan
 import com.healthanalyzer.app.ai.WorkoutType
-import com.healthanalyzer.app.data.RunAnalysis
 import com.healthanalyzer.app.data.RunEntity
 import java.time.DayOfWeek
 import java.time.Instant
@@ -68,7 +67,7 @@ import java.time.format.TextStyle
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 
-private fun WorkoutType.color(): Color = when (this) {
+internal fun WorkoutType.color(): Color = when (this) {
     WorkoutType.EASY -> Color(0xFF2E9E6B)
     WorkoutType.LONG -> Color(0xFF3B7DD8)
     WorkoutType.TEMPO -> Color(0xFFD9822B)
@@ -80,7 +79,6 @@ private fun WorkoutType.color(): Color = when (this) {
 
 private val MONTH_TITLE: DateTimeFormatter = DateTimeFormatter.ofPattern("MMMM yyyy")
 private val DAY_TITLE: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE, d MMMM")
-private val TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
 
 private fun km(v: Double): String = if (v >= 100) "%.0f".format(v) else "%.1f".format(v).removeSuffix(".0")
 private fun runKm(r: RunEntity) = (r.distanceM ?: 0f) / 1000.0
@@ -113,6 +111,15 @@ fun PlanScreen(vm: AiViewModel, onOpenSettings: () -> Unit) {
     val planByDate = remember(workouts) { workouts.groupBy { it.date } }
     val runsByDate = remember(runs) { runs.groupBy { PromptRenderer.localStart(it).toLocalDate() } }
     val othersByDate = remember(others) { others.groupBy { OtherWorkoutText.localStart(it).toLocalDate() } }
+    // Done, done on another day of the week, missed or still to do, for every planned workout.
+    val progress = remember(workouts, runsByDate, othersByDate, today) {
+        PlanProgress.compute(workouts, runsByDate.keys, othersByDate.keys, today)
+    }
+    // Dialogs by workout id (saveable), so they show the stored row and survive rotation.
+    var editingId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var addingOn by rememberSaveable { mutableStateOf<String?>(null) }
+    var movingId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var removingId by rememberSaveable { mutableStateOf<Long?>(null) }
     val hasUpcoming = remember(workouts, today) { workouts.any { it.date >= today.toString() } }
     val recapSettings by vm.recapSettings.collectAsStateWithLifecycle()
     val recap by vm.recap.collectAsStateWithLifecycle()
@@ -234,6 +241,8 @@ fun PlanScreen(vm: AiViewModel, onOpenSettings: () -> Unit) {
                             isPast = date.isBefore(today),
                             selected = date == selected,
                             planned = planByDate[date.toString()].orEmpty(),
+                            status = planByDate[date.toString()]?.firstOrNull()?.let { progress.status(it) },
+                            countedFor = progress.countedFor[date].orEmpty(),
                             runs = runsByDate[date].orEmpty(),
                             otherWorkouts = othersByDate[date].orEmpty().size,
                             onClick = { select(date) },
@@ -290,24 +299,33 @@ fun PlanScreen(vm: AiViewModel, onOpenSettings: () -> Unit) {
             val planned = planByDate[selected.toString()].orEmpty()
             val done = runsByDate[selected].orEmpty().sortedBy { it.startEpochMs }
             val otherDone = othersByDate[selected].orEmpty()
-            if (planned.isEmpty() && done.isEmpty() && otherDone.isEmpty()) {
-                Text(
-                    when {
-                        workouts.isEmpty() -> "No plan yet. Tap Create plan and your AI coach builds one from your runs, profile and baseline."
-                        selected.isBefore(today) -> "No run recorded."
-                        else -> "Rest day – nothing planned."
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            val countedFor = progress.countedFor[selected].orEmpty()
+            // A recording that matched nothing planned: offer the undone workouts of nearby days.
+            val choices = buildList {
+                if (done.isNotEmpty() && planned.none { it.workoutType != WorkoutType.CROSS } && countedFor.none { it.workoutType != WorkoutType.CROSS }) {
+                    addAll(PlanProgress.choicesFor(selected, workouts, progress, cross = false))
+                }
+                if (otherDone.isNotEmpty() && planned.none { it.workoutType == WorkoutType.CROSS } && countedFor.none { it.workoutType == WorkoutType.CROSS }) {
+                    addAll(PlanProgress.choicesFor(selected, workouts, progress, cross = true))
+                }
             }
-            planned.forEach { w ->
-                // Cross training is done by a recorded strength session, hike or ride as well as by a run.
-                val did = done.isNotEmpty() || (w.workoutType == WorkoutType.CROSS && otherDone.isNotEmpty())
-                WorkoutRow(w, done = did, missed = !did && selected.isBefore(today), onDelete = { vm.deletePlanWorkout(w.id) })
-            }
-            done.forEach { r -> RunRow(r) }
-            otherDone.forEach { w -> OtherWorkoutRow(w) }
+            PlanDaySection(
+                day = selected,
+                today = today,
+                hasPlan = workouts.isNotEmpty(),
+                planned = planned,
+                statuses = progress.byId,
+                runs = done,
+                others = otherDone,
+                countedFor = countedFor,
+                choices = choices,
+                onEdit = { editingId = it.id },
+                onMove = { movingId = it.id },
+                onDelete = { removingId = it.id },
+                onMoveHere = { vm.movePlanWorkout(it.id, selected, swap = false) },
+                onAdd = { addingOn = selected.toString() },
+                editable = !state.generating,
+            )
         }
 
         // Weekly progression: done vs planned per week.
@@ -368,6 +386,42 @@ fun PlanScreen(vm: AiViewModel, onOpenSettings: () -> Unit) {
             onUndo = { vm.undoRevision() },
             onStop = vm::stopPlan,
             onDismiss = { showRevise = false; vm.closeRevision() },
+        )
+    }
+    val editing = editingId?.let { id -> workouts.firstOrNull { it.id == id } }
+        ?: addingOn?.let { PlanWorkoutEntity(date = it, type = WorkoutType.EASY.name, title = "") }
+    if (editing != null && !state.generating) {
+        androidx.compose.runtime.key(editing.id, editing.date) {
+            PlanWorkoutDialog(
+                initial = editing,
+                onSave = { vm.savePlanWorkout(it); editingId = null; addingOn = null },
+                onDismiss = { editingId = null; addingOn = null },
+            )
+        }
+    }
+    val moving = movingId?.let { id -> workouts.firstOrNull { it.id == id } }
+    if (moving != null && !state.generating) {
+        androidx.compose.runtime.key(moving.id, moving.date) {
+            MovePlanWorkoutDialog(
+                workout = moving,
+                today = today,
+                planByDate = planByDate,
+                onMove = { to, swapDays ->
+                    vm.movePlanWorkout(moving.id, to, swapDays)
+                    movingId = null
+                    select(to)
+                },
+                onDismiss = { movingId = null },
+            )
+        }
+    }
+    workouts.firstOrNull { it.id == removingId }?.let { w ->
+        AlertDialog(
+            onDismissRequest = { removingId = null },
+            title = { Text("Remove this workout?") },
+            text = { Text("${w.title} on ${w.localDate?.format(PLAN_DAY) ?: w.date} is taken off the plan.") },
+            confirmButton = { TextButton(onClick = { vm.deletePlanWorkout(w.id); removingId = null }) { Text("Remove") } },
+            dismissButton = { TextButton(onClick = { removingId = null }) { Text("Cancel") } },
         )
     }
     if (confirmClear) {
@@ -497,6 +551,10 @@ private fun DayCell(
     isPast: Boolean,
     selected: Boolean,
     planned: List<PlanWorkoutEntity>,
+    /** Of the first planned workout. */
+    status: PlanProgress.Status?,
+    /** Planned workouts of earlier days this day's recordings stood in for. */
+    countedFor: List<PlanWorkoutEntity>,
     runs: List<RunEntity>,
     otherWorkouts: Int,
     onClick: () -> Unit,
@@ -538,18 +596,31 @@ private fun DayCell(
         }
         val doneKm = runs.sumOf { runKm(it) }
         val workout = planned.firstOrNull()
+        val stoodIn = countedFor.firstOrNull { it.workoutType != WorkoutType.CROSS } ?: countedFor.firstOrNull()
         if (workout != null) {
-            // Filled = to do or done (✓); faded = a past day with nothing done.
-            val crossDone = workout.workoutType == WorkoutType.CROSS && otherWorkouts > 0
-            val missed = isPast && runs.isEmpty() && !crossDone
+            // Filled = to do or done (✓); "→ Tue" = done on another day; faded = a past day with nothing done.
             val label = workout.distanceKm?.let { km(it.toDouble()) } ?: workout.workoutType.short
+            val state = status?.state ?: if (isPast) PlanProgress.State.MISSED else PlanProgress.State.PLANNED
             Chip(
-                text = when {
-                    runs.isNotEmpty() -> "✓ ${km(doneKm)}"
-                    crossDone -> "✓ ${workout.workoutType.short}"
+                text = when (state) {
+                    PlanProgress.State.DONE -> if (runs.isNotEmpty()) "✓ ${km(doneKm)}" else "✓ ${workout.workoutType.short}"
+                    PlanProgress.State.DONE_OTHER_DAY -> "→ ${status!!.doneOn!!.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.ENGLISH)}"
                     else -> label
                 },
-                background = workout.workoutType.color().copy(alpha = if (missed) 0.3f else 1f),
+                background = workout.workoutType.color().copy(
+                    alpha = when (state) {
+                        PlanProgress.State.MISSED -> 0.3f
+                        PlanProgress.State.DONE_OTHER_DAY -> 0.55f
+                        else -> 1f
+                    },
+                ),
+                content = Color.White,
+            )
+        } else if (stoodIn != null) {
+            // Nothing planned here, but the run stood in for an earlier day's session.
+            Chip(
+                text = if (stoodIn.workoutType != WorkoutType.CROSS) "✓ ${km(doneKm)}" else "✓ ${stoodIn.workoutType.short}",
+                background = stoodIn.workoutType.color(),
                 content = Color.White,
             )
         } else if (runs.isNotEmpty()) {
@@ -565,62 +636,6 @@ private fun Chip(text: String, background: Color, content: Color) {
         contentAlignment = Alignment.Center,
     ) {
         Text(text, fontSize = 10.sp, lineHeight = 13.sp, fontWeight = FontWeight.SemiBold, color = content, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip)
-    }
-}
-
-@Composable
-private fun WorkoutRow(w: PlanWorkoutEntity, done: Boolean, missed: Boolean, onDelete: () -> Unit) {
-    val type = w.workoutType
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.padding(top = 3.dp).width(4.dp).height(40.dp).clip(RoundedCornerShape(2.dp)).background(type.color()))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(w.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f, fill = false))
-                when {
-                    done -> StatusBadge("Done", containerColor = type.color().copy(alpha = 0.18f), contentColor = MaterialTheme.colorScheme.onSurface, dotColor = type.color())
-                    missed -> StatusBadge("Missed")
-                }
-            }
-            val facts = listOfNotNull(
-                type.label,
-                w.distanceKm?.let { "${km(it.toDouble())} km" },
-                w.durationMin?.let { "$it min" },
-            ).joinToString(" · ")
-            Text(facts, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (w.target.isNotBlank()) Text("Target: ${w.target}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-            if (w.notes.isNotBlank()) Text(w.notes, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(
-                "Remove",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onDelete).padding(vertical = 4.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun RunRow(r: RunEntity) {
-    val dist = runKm(r)
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        AppIcons.Runner(modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
-        Column(Modifier.weight(1f)) {
-            Text(
-                "Ran ${"%.2f".format(dist)} km in ${RunAnalysis.formatDuration(r.durationSec)}",
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
-            )
-            Text(
-                listOfNotNull(
-                    PromptRenderer.localStart(r).format(TIME),
-                    PromptRenderer.typeLabel(r.exerciseType),
-                    if (dist > 0) "${RunAnalysis.formatPace(r.durationSec / dist)}/km" else null,
-                    r.meanHeartRate?.let { "%.0f bpm".format(it) },
-                ).joinToString(" · "),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
     }
 }
 

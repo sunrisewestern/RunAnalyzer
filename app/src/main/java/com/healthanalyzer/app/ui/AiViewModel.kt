@@ -746,6 +746,17 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deletePlanWorkout(id: Long) = viewModelScope.launch { dao.deletePlanWorkout(id) }
 
+    /** Stores an edited workout, or adds a new one (id 0). */
+    fun savePlanWorkout(workout: com.healthanalyzer.app.ai.PlanWorkoutEntity) = viewModelScope.launch {
+        if (workout.id == 0L) dao.insertPlanWorkout(workout.copy(createdEpochMs = System.currentTimeMillis()))
+        else dao.updatePlanWorkout(workout)
+    }
+
+    /** Moves workout [id] to [to]; with [swap], whatever was planned on [to] takes its old day. */
+    fun movePlanWorkout(id: Long, to: java.time.LocalDate, swap: Boolean) = viewModelScope.launch {
+        dao.movePlanWorkout(id, to.toString(), swap)
+    }
+
     /** Removes planned workouts from today on; past days stay as history. */
     fun clearUpcomingPlan() = viewModelScope.launch {
         dao.deletePlanFrom(java.time.LocalDate.now().toString())

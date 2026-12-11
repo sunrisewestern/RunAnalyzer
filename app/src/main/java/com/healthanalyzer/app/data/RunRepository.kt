@@ -4,6 +4,8 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import com.healthanalyzer.app.samsung.SamsungHealthSource
 import com.healthanalyzer.app.samsung.SyncedRun
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
@@ -29,8 +31,13 @@ class RunRepository(
 ) {
     fun observeRuns() = dao.observeRuns()
 
-    /** Workouts that aren't runs, 15 minutes or longer (shorter ones are mostly auto-detected strolls). */
+    /**
+     * Workouts that aren't runs, 15 minutes or longer (shorter ones are mostly auto-detected strolls),
+     * logged with notes or exercises ([OtherWorkoutDetails.isLogged]).
+     */
     fun observeOtherWorkouts() = dao.observeOtherWorkouts(MIN_SHOWN_OTHER_SEC)
+        .map { OtherWorkoutDetails.loggedOnly(it) }
+        .flowOn(kotlinx.coroutines.Dispatchers.Default)
 
     /**
      * Pulls runs from Samsung Health into the local database.

@@ -165,7 +165,11 @@ object TrainingLoad {
         val dated = plan.mapNotNull { w -> w.localDate?.let { it to w } }.sortedBy { it.first }
         if (dated.isEmpty()) return "(no training plan saved)"
         val runsByDay = runs.groupBy { date(it) }
-        val doneToday = runsByDay[today].orEmpty().isNotEmpty()
+        val progress = PlanProgress.compute(dated.map { it.second }, runsByDay.keys, othersByDay.keys, today)
+        // By identity: plans built in tests share id 0.
+        val statusOf = java.util.IdentityHashMap<PlanWorkoutEntity, PlanProgress.Status>()
+        dated.forEachIndexed { i, (_, w) -> statusOf[w] = progress.statuses[i] }
+        val doneToday = runsByDay[today].orEmpty().isNotEmpty() || othersByDay[today].orEmpty().isNotEmpty()
         // Today counts as past only once something was recorded; otherwise it is still upcoming.
         val lastPast = if (doneToday) today else today.minusDays(1)
         val from = maxOf(today.minusWeeks(weeks.toLong()), dated.first().first)
@@ -178,20 +182,22 @@ object TrainingLoad {
                 appendLine("Plan vs actual: the saved plan starts on ${dated.first().first}, so there is nothing to compare yet.")
             } else {
                 appendLine("Plan vs actual, $from to $lastPast (days with neither a planned session nor a recording are left out):")
+                appendLine("The athlete may do a session on another day of the same week; \"done on\" says which.")
                 appendLine("date | planned | recorded")
                 val planByDay = past.groupBy({ it.first }, { it.second })
                 var day = from
-                var matched = 0
                 while (day <= lastPast) {
                     val planned = planByDay[day].orEmpty()
                     val done = runsByDay[day].orEmpty().sortedBy { it.startEpochMs }
                     val other = othersByDay[day].orEmpty().sortedBy { it.startEpochMs }
                     if (planned.isNotEmpty() || done.isNotEmpty() || other.isNotEmpty()) {
-                        if (planned.any { it.workoutType != WorkoutType.CROSS } && done.isNotEmpty()) matched++
                         appendLine(
                             listOf(
                                 dayLabel(day),
-                                planned.joinToString("; ") { workout(it) }.ifEmpty { "nothing planned" },
+                                planned.joinToString("; ") { w ->
+                                    val status = statusOf[w]
+                                    workout(w) + if (status?.state == PlanProgress.State.DONE_OTHER_DAY) " (done on ${dayLabel(status.doneOn!!)})" else ""
+                                }.ifEmpty { "nothing planned" },
                                 (done.map { session(it) } + other.map { session(it) }).joinToString("; ").ifEmpty { "nothing recorded" },
                             ).joinToString(" | "),
                         )
@@ -200,11 +206,14 @@ object TrainingLoad {
                 }
                 val plannedRuns = past.map { it.second }.filter { it.workoutType != WorkoutType.CROSS }
                 val doneRuns = runs.filter { date(it) in from..lastPast }
+                val donePlanned = plannedRuns.mapNotNull { statusOf[it] }.filter { it.done }
+                val moved = donePlanned.count { it.state == PlanProgress.State.DONE_OTHER_DAY }
                 appendLine(
-                    "Totals: runs planned %d (%.1f km) · runs and walks recorded %d (%.1f km) · %d of %d planned run days had one recorded that day".format(
+                    "Totals: runs planned %d (%.1f km) · runs and walks recorded %d (%.1f km) · %d of %d planned runs done%s".format(
                         plannedRuns.size, plannedRuns.sumOf { (it.distanceKm ?: 0f).toDouble() },
                         doneRuns.size, doneRuns.sumOf { km(it) },
-                        matched, plannedRuns.map { it.date }.distinct().size,
+                        donePlanned.size, plannedRuns.size,
+                        if (moved > 0) " ($moved of them on another day of the week)" else "",
                     ),
                 )
             }

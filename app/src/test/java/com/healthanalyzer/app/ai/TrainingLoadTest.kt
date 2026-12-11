@@ -84,10 +84,19 @@ class TrainingLoadTest {
         assertTrue(text, text.contains("2026-11-09 Mon | Easy run: Easy 3.5 km, 3.5 km, target HR < 141 bpm | Outdoor run 3.70 km in 23:00"))
         assertTrue(text, text.contains("2026-11-10 Tue | nothing planned | Outdoor run 6.45 km"))
         assertTrue(text, text.contains("2026-11-11 Wed | Easy run: Easy 3.5 km, 3.5 km, target HR < 141 bpm | nothing recorded"))
-        assertTrue(text, text.contains("runs planned 2 (7.0 km) · runs and walks recorded 2 (10.2 km) · 1 of 2 planned run days"))
+        assertTrue(text, text.contains("runs planned 2 (7.0 km) · runs and walks recorded 2 (10.2 km) · 1 of 2 planned runs done"))
         assertTrue(text, text.contains("2026-11-13 Fri | Long run: Long 4.5 km"))
         assertFalse(text, text.contains(today.plusDays(30).toString()))
         assertFalse("runs from before the plan started are not compared", text.contains("8.00 km"))
+    }
+
+    @Test fun planReviewCountsASessionRunLaterInTheWeek() {
+        // Monday's easy run was done on Tuesday; Wednesday's was skipped.
+        val plan = listOf(planned(today.minusDays(3), 6f), planned(today.minusDays(1), 6f))
+        val text = TrainingLoad.planReview(plan, listOf(run(today.minusDays(2), 6.2, 37)), weeks = 4, today = today)
+        println(text)
+        assertTrue(text, text.contains("2026-11-09 Mon | Easy run: Easy 6.0 km, 6.0 km, target HR < 141 bpm (done on 2026-11-10 Tue) | nothing recorded"))
+        assertTrue(text, text.contains("1 of 2 planned runs done (1 of them on another day of the week)"))
     }
 
     @Test fun planReviewWithoutPlan() {

@@ -112,18 +112,32 @@ object OtherWorkoutDetails {
     fun shownTitle(row: OtherWorkoutEntity, details: WorkoutDetails? = of(row)): String? =
         row.title?.trim()?.takeIf { it.isNotEmpty() } ?: details?.title?.trim()?.takeIf { it.isNotEmpty() }
 
+    /**
+     * Whether [row] is training the athlete logged: its Health Connect copy has notes or exercises.
+     * Sessions without either are mostly activity the watch detected on its own, not workouts.
+     */
+    fun isLogged(row: OtherWorkoutEntity, details: WorkoutDetails? = of(row)): Boolean =
+        details != null && (!details.notes.isNullOrBlank() || details.exerciseList.isNotEmpty())
+
+    /** [rows] without the sessions that aren't [isLogged]. */
+    fun loggedOnly(rows: List<OtherWorkoutEntity>): List<OtherWorkoutEntity> = rows.filter { isLogged(it) }
+
     /** Whether [details] say more about [row] than the row itself does. */
     fun addsTo(details: WorkoutDetails, row: OtherWorkoutEntity): Boolean =
         details.exerciseList.isNotEmpty() || !details.notes.isNullOrBlank() || (details.laps ?: 0) > 0 ||
             (!details.title.isNullOrBlank() && row.title.isNullOrBlank()) ||
             shownType(row, details) != row.exerciseType
 
-    /** How much [details] tell: weighted sets 3, exercises 2, notes, title or laps 1, else 0. */
+    /**
+     * How much [details] tell: weighted sets 4, exercises 3, notes 2, title or laps 1, else 0.
+     * Notes outrank a bare title: without them a session isn't [isLogged] and drops out of the plan.
+     */
     fun richness(details: WorkoutDetails?): Int = when {
         details == null -> 0
-        details.exerciseList.any { e -> e.setList.any { it.weightKg != null } } -> 3
-        details.exerciseList.isNotEmpty() -> 2
-        !details.notes.isNullOrBlank() || !details.title.isNullOrBlank() || (details.laps ?: 0) > 0 -> 1
+        details.exerciseList.any { e -> e.setList.any { it.weightKg != null } } -> 4
+        details.exerciseList.isNotEmpty() -> 3
+        !details.notes.isNullOrBlank() -> 2
+        !details.title.isNullOrBlank() || (details.laps ?: 0) > 0 -> 1
         else -> 0
     }
 
