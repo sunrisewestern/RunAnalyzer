@@ -128,6 +128,29 @@ class TrainingPlanTest {
     }
 
     @Test
+    fun editingOneWorkoutKeepsItsDayAndWhatTheAnswerLeavesOut() {
+        val tempo = PlanWorkoutEntity(
+            id = 7, date = "2026-11-12", type = "TEMPO", title = "Tempo 6 km", distanceKm = 6f, durationMin = 40,
+            target = "5'30\"/km", notes = "2 km warm-up", createdEpochMs = 5,
+        )
+        val long = PlanWorkoutEntity(id = 8, date = "2026-11-15", type = "LONG", title = "Long 14 km", distanceKm = 14f)
+        val prompt = TrainingPlan.editTemplate("Easier please", start, tempo, listOf(long), "Sub-55 10 km")
+        assertTrue(prompt, "What I want changed: Easier please" in prompt)
+        assertTrue(prompt, "- Sun 2026-11-15: Long 14 km, 14.0 km" in prompt)
+        assertTrue(prompt, "\"title\": \"Tempo 6 km\"" in prompt)
+
+        val reply = """```json
+            {"summary": "Easier.", "workout": {"date": "2026-11-20", "type": "easy", "title": "Easy 5 km", "distance_km": 5, "duration_min": null}}
+        ```"""
+        val edit = TrainingPlan.parseEdit(reply, tempo)
+        assertEquals("Easier.", edit.summary)
+        assertEquals(tempo.copy(type = "EASY", title = "Easy 5 km", distanceKm = 5f, durationMin = null), edit.workout)
+
+        assertThrows(PlanParseException::class.java) { TrainingPlan.parseEdit("""{"summary": "x", "workout": {"type": "ea""", tempo) }
+        assertThrows(PlanParseException::class.java) { TrainingPlan.parseEdit("""{"workout": {"type": "rest", "title": "Rest"}}""", tempo) }
+    }
+
+    @Test
     fun plannedKmSumsTheWeek() {
         val w = listOf(
             PlanWorkoutEntity(date = "2026-11-09", type = "EASY", title = "a", distanceKm = 5f),

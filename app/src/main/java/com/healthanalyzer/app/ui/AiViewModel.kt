@@ -742,6 +742,66 @@ class AiViewModel(app: Application) : AndroidViewModel(app) {
         _revision.value = RevisionState()
     }
 
+    // ---- Editing one workout with AI --------------------------------------------------------
+
+    /** The AI's version of the workout in the editor; [atMs] tells one answer from the next. */
+    data class WorkoutEditResult(val workout: com.healthanalyzer.app.ai.PlanWorkoutEntity, val summary: String, val atMs: Long)
+
+    data class WorkoutEditState(val running: Boolean = false, val error: String? = null, val result: WorkoutEditResult? = null)
+
+    private val _workoutEdit = MutableStateFlow(WorkoutEditState())
+    val workoutEdit: StateFlow<WorkoutEditState> = _workoutEdit.asStateFlow()
+
+    private var workoutEditJob: Job? = null
+
+    /**
+     * Asks the model to change [draft], the workout as it stands in the editor. The answer only
+     * fills in the editor; nothing is stored until the athlete saves it.
+     */
+    fun editWorkoutWithAi(providerId: Long?, draft: com.healthanalyzer.app.ai.PlanWorkoutEntity, request: String) {
+        val text = request.trim()
+        if (text.isEmpty() || _workoutEdit.value.running) return
+        val provider = providerFor(com.healthanalyzer.app.ai.AiTask.PLAN, providerId)
+        if (provider == null) {
+            _workoutEdit.value = WorkoutEditState(error = "Add an AI provider in Settings first.")
+            return
+        }
+        _workoutEdit.value = WorkoutEditState(running = true)
+        workoutEditJob = viewModelScope.launch {
+            AiKeepAlive.acquire(getApplication())
+            try {
+                val today = java.time.LocalDate.now()
+                val day = draft.localDate ?: today
+                val nearby = dao.planBetween(day.minusDays(7).toString(), day.plusDays(7).toString()).filter { it.id != draft.id }
+                val system = listOf(renderer.render(com.healthanalyzer.app.ai.TrainingPlan.EDIT_SYSTEM, null), provider.extraSystem)
+                    .filter { it.isNotBlank() }.joinToString("\n\n")
+                val user = renderer.render(
+                    com.healthanalyzer.app.ai.TrainingPlan.editTemplate(text, today, draft, nearby, _planInfo.value.goal),
+                    null,
+                )
+                val output = StringBuilder()
+                LlmClients.forProtocol(provider.protocol).stream(provider.toConfig(), system, user).collect { output.append(it) }
+                val parsed = com.healthanalyzer.app.ai.TrainingPlan.parseEdit(output.toString(), draft)
+                _workoutEdit.value = WorkoutEditState(
+                    result = WorkoutEditResult(parsed.workout, parsed.summary.ifBlank { "Workout updated." }, System.currentTimeMillis()),
+                )
+            } catch (e: CancellationException) {
+                // closeWorkoutEdit has already reset the state, maybe for the next workout.
+                throw e
+            } catch (e: Exception) {
+                _workoutEdit.value = WorkoutEditState(error = e.message ?: e.javaClass.simpleName)
+            } finally {
+                AiKeepAlive.release(getApplication())
+            }
+        }
+    }
+
+    /** Stops a running request and forgets the last answer. */
+    fun closeWorkoutEdit() {
+        workoutEditJob?.cancel()
+        _workoutEdit.value = WorkoutEditState()
+    }
+
     fun dismissPlanError() = _plan.update { it.copy(error = null) }
 
     fun deletePlanWorkout(id: Long) = viewModelScope.launch { dao.deletePlanWorkout(id) }

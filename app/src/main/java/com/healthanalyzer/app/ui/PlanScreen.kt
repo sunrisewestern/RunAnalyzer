@@ -394,8 +394,13 @@ fun PlanScreen(vm: AiViewModel, onOpenSettings: () -> Unit) {
         androidx.compose.runtime.key(editing.id, editing.date) {
             PlanWorkoutDialog(
                 initial = editing,
-                onSave = { vm.savePlanWorkout(it); editingId = null; addingOn = null },
-                onDismiss = { editingId = null; addingOn = null },
+                onSave = { vm.savePlanWorkout(it); editingId = null; addingOn = null; vm.closeWorkoutEdit() },
+                onDismiss = { editingId = null; addingOn = null; vm.closeWorkoutEdit() },
+                ai = vm.workoutEdit.collectAsStateWithLifecycle().value,
+                providers = providers,
+                defaultProviderId = taskModels.liveProviderId(com.healthanalyzer.app.ai.AiTask.PLAN, rawProviders) ?: vm.analyze.collectAsStateWithLifecycle().value.providerId,
+                onAskAi = vm::editWorkoutWithAi,
+                onStopAi = vm::closeWorkoutEdit,
             )
         }
     }
@@ -800,7 +805,7 @@ private fun RevisePlanDialog(
     )
 }
 
-private fun providerLabel(p: AiProviderEntity): String {
+internal fun providerLabel(p: AiProviderEntity): String {
     val thinking = if (p.thinkingLevel != com.healthanalyzer.app.ai.ThinkingLevel.DEFAULT) " · ${p.thinkingLevel.label}" else ""
     return "${p.name} (${p.model.ifBlank { p.protocol.label }}$thinking)"
 }

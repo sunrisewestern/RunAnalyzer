@@ -384,6 +384,62 @@ object TrainingPlan {
         )
     }.trimEnd()
 
+    val EDIT_SYSTEM = """
+        You are the athlete's running coach. They ask you to change one session of their training
+        plan. Change only what the request needs and keep the rest of the session as it is, but make
+        its title, distance, time, target and notes agree with each other. Use the athlete's real
+        heart-rate zones and recent paces for targets. Keep it safe next to the sessions around it.
+        You can only change this session: not its day, and not other sessions. If the request needs
+        that, or is only a question, return the session unchanged and say so in the summary.
+        Your whole reply must be one JSON object and nothing else – no Markdown fences, no text
+        before or after it.
+    """.trimIndent()
+
+    /**
+     * User message asking for a changed [workout]; [nearby] are the sessions planned around it,
+     * which stay as they are.
+     */
+    fun editTemplate(
+        request: String,
+        today: LocalDate,
+        workout: PlanWorkoutEntity,
+        nearby: List<PlanWorkoutEntity>,
+        goal: String = "",
+    ): String = buildString {
+        appendLine("Athlete:")
+        appendLine("{{athlete}}")
+        appendLine()
+        appendLine("{{recent_runs:14}}")
+        appendLine()
+        appendLine("{{recovery:7}}")
+        appendLine()
+        appendLine("Today is $today (${weekday(today)}).")
+        if (goal.isNotBlank()) appendLine("My goal and constraints for this plan: ${goal.trim()}")
+        appendLine()
+        if (nearby.isNotEmpty()) {
+            appendLine("Planned around it (these stay as they are):")
+            nearby.forEach { w -> appendLine("- ${w.localDate?.let { weekday(it) + " " }.orEmpty()}${w.date}: ${describe(w)}") }
+            appendLine()
+        }
+        appendLine("The session to change:")
+        appendLine(toJson(listOf(workout)))
+        appendLine()
+        appendLine("What I want changed: ${request.trim()}")
+        appendLine()
+        appendLine(
+            """
+            Reply with one JSON object in exactly this shape:
+            {
+              "summary": "Under 40 words, written in {{language}}: what you changed and why, or the answer to my question.",
+              "workout": { the session after the change, in the same fields as above }
+            }
+            Rules: type is one of easy, long, tempo, intervals, recovery, race, cross; distance_km is the
+            session's total distance as a number (null for cross-training); write title, target and
+            notes in {{language}}; keep notes under 60 words.
+            """.trimIndent(),
+        )
+    }.trimEnd()
+
     /** The plan in the same JSON fields the model is asked to reply with. */
     fun toJson(workouts: List<PlanWorkoutEntity>): String {
         val array = JsonArray()
@@ -469,14 +525,12 @@ object TrainingPlan {
                 ?: return@mapNotNull null
             if (date.isBefore(start) || date.isAfter(end)) return@mapNotNull null
             val type = WorkoutType.parse(o.str("type") ?: o.str("title")) ?: return@mapNotNull null
-            val km = (o.num("distance_km") ?: o.num("distanceKm") ?: o.num("distance"))?.takeIf { it > 0 && it < 500 }
             PlanWorkoutEntity(
                 date = date.toString(),
                 type = type.name,
                 title = o.str("title")?.trim().orEmpty().ifBlank { type.label },
-                distanceKm = km?.toFloat(),
-                durationMin = (o.num("duration_min") ?: o.num("durationMin") ?: o.num("duration"))
-                    ?.takeIf { it > 0 && it < 1440 }?.let { Math.round(it).toInt() },
+                distanceKm = o.distanceKm(),
+                durationMin = o.durationMin(),
                 target = o.str("target")?.trim().orEmpty(),
                 notes = (o.str("notes") ?: o.str("description"))?.trim().orEmpty(),
                 createdEpochMs = nowEpochMs,
@@ -485,6 +539,47 @@ object TrainingPlan {
         if (workouts.isEmpty()) throw PlanParseException("The model's plan had no workouts between $start and $end.")
         return Parsed(summary, workouts)
     }
+
+    data class ParsedEdit(val summary: String, val workout: PlanWorkoutEntity)
+
+    /**
+     * Reads the model's answer to [editTemplate]. The session keeps the day and id of [original],
+     * and every field the answer leaves out.
+     */
+    fun parseEdit(text: String, original: PlanWorkoutEntity): ParsedEdit {
+        val root = candidates(text).firstNotNullOfOrNull { c ->
+            runCatching { JsonParser.parseString(c) }.getOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+        }
+        val o = root?.get("workout")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: root?.let(::workoutsArray)?.singleOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: root?.takeIf { it.has("type") && it.has("title") }
+            ?: throw PlanParseException(
+                if (text.isBlank()) "The model returned an empty reply." else "The model's reply wasn't a complete workout.",
+            )
+        val rawType = o.str("type")
+        val type = if (rawType.isNullOrBlank()) original.workoutType else WorkoutType.parse(rawType)
+            ?: throw PlanParseException("The model suggests a rest day. To rest, remove the workout instead.")
+        return ParsedEdit(
+            summary = root?.str("summary").orEmpty().trim(),
+            workout = original.copy(
+                type = type.name,
+                title = o.str("title")?.trim()?.ifBlank { type.label } ?: original.title,
+                distanceKm = if (DISTANCE_KEYS.any(o::has)) o.distanceKm() else original.distanceKm,
+                durationMin = if (DURATION_KEYS.any(o::has)) o.durationMin() else original.durationMin,
+                target = o.str("target")?.trim() ?: original.target,
+                notes = (o.str("notes") ?: o.str("description"))?.trim() ?: original.notes,
+            ),
+        )
+    }
+
+    private val DISTANCE_KEYS = listOf("distance_km", "distanceKm", "distance")
+    private val DURATION_KEYS = listOf("duration_min", "durationMin", "duration")
+
+    private fun JsonObject.distanceKm(): Float? =
+        DISTANCE_KEYS.firstNotNullOfOrNull { num(it) }?.takeIf { it > 0 && it < 500 }?.toFloat()
+
+    private fun JsonObject.durationMin(): Int? =
+        DURATION_KEYS.firstNotNullOfOrNull { num(it) }?.takeIf { it > 0 && it < 1440 }?.let { Math.round(it).toInt() }
 
     /** The reply itself, then the outermost {...} and [...] found in it. */
     private fun candidates(text: String): List<String> {

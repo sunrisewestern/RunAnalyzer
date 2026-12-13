@@ -22,12 +22,16 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -43,6 +47,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.healthanalyzer.app.ai.AiProviderEntity
 import com.healthanalyzer.app.ai.PlanProgress
 import com.healthanalyzer.app.ai.PlanWorkoutEntity
 import com.healthanalyzer.app.ai.PromptRenderer
@@ -237,12 +242,21 @@ private fun PlanRunRow(r: RunEntity) {
     }
 }
 
-/** Edits a planned workout, or fills in a new one ([initial] with id 0). */
+/**
+ * Edits a planned workout, or fills in a new one ([initial] with id 0). A planned workout can also
+ * be changed with AI ([onAskAi] gets the workout as it stands in the fields): the answer in [ai]
+ * fills in the fields, and is kept only when the athlete saves.
+ */
 @Composable
 internal fun PlanWorkoutDialog(
     initial: PlanWorkoutEntity,
     onSave: (PlanWorkoutEntity) -> Unit,
     onDismiss: () -> Unit,
+    ai: AiViewModel.WorkoutEditState = AiViewModel.WorkoutEditState(),
+    providers: List<AiProviderEntity> = emptyList(),
+    defaultProviderId: Long? = null,
+    onAskAi: (providerId: Long?, draft: PlanWorkoutEntity, request: String) -> Unit = { _, _, _ -> },
+    onStopAi: () -> Unit = {},
 ) {
     val isNew = initial.id == 0L
     var type by rememberSaveable { mutableStateOf(initial.workoutType) }
@@ -255,79 +269,166 @@ internal fun PlanWorkoutDialog(
     val distanceKm = distance.trim().replace(',', '.').toFloatOrNull()?.takeIf { it.isFinite() && it > 0 && it < 500 }
     val durationMin = duration.trim().toIntOrNull()?.takeIf { it in 1 until 24 * 60 }
     val valid = (distance.isBlank() || distanceKm != null) && (duration.isBlank() || durationMin != null)
+    val draft = initial.copy(
+        type = type.name,
+        title = title.trim().ifEmpty { type.label },
+        distanceKm = distanceKm,
+        durationMin = durationMin,
+        target = target.trim(),
+        notes = notes.trim(),
+    )
+
+    // Each answer fills in the fields once; after a rotation it must not undo later typing.
+    var filledInAt by rememberSaveable { mutableStateOf(0L) }
+    var request by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(ai.result) {
+        val result = ai.result ?: return@LaunchedEffect
+        if (result.atMs == filledInAt) return@LaunchedEffect
+        filledInAt = result.atMs
+        request = ""
+        type = result.workout.workoutType
+        title = result.workout.title
+        distance = result.workout.distanceKm?.let { distanceText(it.toDouble()) }.orEmpty()
+        duration = result.workout.durationMin?.toString().orEmpty()
+        target = result.workout.target
+        notes = result.workout.notes
+    }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        // A tap outside must not throw away a request that is being answered.
+        onDismissRequest = { if (!ai.running) onDismiss() },
         title = { Text(if (isNew) "Add a workout" else "Edit workout") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(initial.localDate?.format(SHORT_DAY) ?: initial.date, style = MaterialTheme.typography.labelLarge)
-                Picker("Type", type, WorkoutType.entries, { it.label }, { type = it })
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("Title") },
-                    placeholder = { Text(type.label) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("plan_edit_title"),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = distance,
-                        onValueChange = { distance = it },
-                        label = { Text("Distance (km)") },
-                        isError = distance.isNotBlank() && distanceKm == null,
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier.weight(1f).testTag("plan_edit_distance"),
-                    )
-                    OutlinedTextField(
-                        value = duration,
-                        onValueChange = { duration = it },
-                        label = { Text("Time (min)") },
-                        isError = duration.isNotBlank() && durationMin == null,
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f).testTag("plan_edit_duration"),
+                if (!isNew) {
+                    EditWithAiSection(
+                        state = ai,
+                        providers = providers,
+                        defaultProviderId = defaultProviderId,
+                        request = request,
+                        onRequestChange = { request = it },
+                        canAsk = valid,
+                        onAsk = { providerId -> onAskAi(providerId, draft, request) },
+                        onStop = onStopAi,
                     )
                 }
-                OutlinedTextField(
-                    value = target,
-                    onValueChange = { target = it },
-                    label = { Text("Target pace / heart rate") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = notes,
-                    onValueChange = { notes = it },
-                    label = { Text("How to run it") },
-                    minLines = 2,
-                    maxLines = 5,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                // The answer replaces every field, so typing waits for it.
+                if (!ai.running) {
+                    Picker("Type", type, WorkoutType.entries, { it.label }, { type = it })
+                    OutlinedTextField(
+                        value = title,
+                        onValueChange = { title = it },
+                        label = { Text("Title") },
+                        placeholder = { Text(type.label) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("plan_edit_title"),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = distance,
+                            onValueChange = { distance = it },
+                            label = { Text("Distance (km)") },
+                            isError = distance.isNotBlank() && distanceKm == null,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1f).testTag("plan_edit_distance"),
+                        )
+                        OutlinedTextField(
+                            value = duration,
+                            onValueChange = { duration = it },
+                            label = { Text("Time (min)") },
+                            isError = duration.isNotBlank() && durationMin == null,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f).testTag("plan_edit_duration"),
+                        )
+                    }
+                    OutlinedTextField(
+                        value = target,
+                        onValueChange = { target = it },
+                        label = { Text("Target pace / heart rate") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = notes,
+                        onValueChange = { notes = it },
+                        label = { Text("How to run it") },
+                        minLines = 2,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = valid,
-                onClick = {
-                    onSave(
-                        initial.copy(
-                            type = type.name,
-                            title = title.trim().ifEmpty { type.label },
-                            distanceKm = distanceKm,
-                            durationMin = durationMin,
-                            target = target.trim(),
-                            notes = notes.trim(),
-                        ),
-                    )
-                },
+                enabled = valid && !ai.running,
+                onClick = { onSave(draft) },
                 modifier = Modifier.testTag("plan_edit_save"),
             ) { Text(if (isNew) "Add" else "Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
+}
+
+/** "Edit with AI" in the workout editor: a request in the athlete's words, then what was changed. */
+@Composable
+private fun EditWithAiSection(
+    state: AiViewModel.WorkoutEditState,
+    providers: List<AiProviderEntity>,
+    defaultProviderId: Long?,
+    request: String,
+    onRequestChange: (String) -> Unit,
+    canAsk: Boolean,
+    onAsk: (providerId: Long?) -> Unit,
+    onStop: () -> Unit,
+) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    var providerId by rememberSaveable { mutableStateOf(defaultProviderId) }
+    val provider = providers.firstOrNull { it.id == providerId } ?: providers.firstOrNull()
+    val scheme = MaterialTheme.colorScheme
+
+    if (!open) {
+        OutlinedButton(
+            onClick = { open = true },
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth().testTag("plan_edit_ai"),
+        ) { Text("Edit with AI") }
+        return
+    }
+    if (state.running) {
+        Text("Your coach is changing the workout…", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+        TextButton(onClick = onStop, modifier = Modifier.testTag("plan_edit_ai_stop")) { Text("Stop") }
+        return
+    }
+    state.result?.let {
+        MarkdownText(it.summary)
+        Text("Check the fields below, then save.", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+    }
+    state.error?.let {
+        Text("Nothing was changed: $it", style = MaterialTheme.typography.bodySmall, color = scheme.error)
+    }
+    OutlinedTextField(
+        value = request,
+        onValueChange = onRequestChange,
+        label = { Text(if (state.result == null) "What should change?" else "Anything else?") },
+        placeholder = { Text("Make it 45 minutes on a treadmill") },
+        minLines = 2,
+        maxLines = 4,
+        modifier = Modifier.fillMaxWidth().testTag("plan_edit_ai_request"),
+    )
+    if (providers.size > 1) {
+        Picker("AI model", provider, providers, { providerLabel(it) }, { providerId = it.id })
+    }
+    Button(
+        onClick = { onAsk(provider?.id) },
+        enabled = canAsk && request.isNotBlank(),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth().testTag("plan_edit_ai_send"),
+    ) { Text("Ask AI") }
 }
 
 /**

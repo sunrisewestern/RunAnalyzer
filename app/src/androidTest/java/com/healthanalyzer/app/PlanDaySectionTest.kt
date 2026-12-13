@@ -1,5 +1,8 @@
 package com.healthanalyzer.app
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
@@ -14,6 +17,7 @@ import com.healthanalyzer.app.ai.PlanProgress
 import com.healthanalyzer.app.ai.PlanWorkoutEntity
 import com.healthanalyzer.app.ai.WorkoutType
 import com.healthanalyzer.app.data.RunEntity
+import com.healthanalyzer.app.ui.AiViewModel
 import com.healthanalyzer.app.ui.MovePlanWorkoutDialog
 import com.healthanalyzer.app.ui.PlanDaySection
 import com.healthanalyzer.app.ui.PlanWorkoutDialog
@@ -185,6 +189,36 @@ class PlanDaySectionTest {
         rule.onNodeWithTag("plan_edit_distance").performTextInput("8,5")
         rule.onNodeWithTag("plan_edit_save").performClick()
         assertEquals(easyMonday.copy(title = "Easy 8 km", distanceKm = 8.5f), saved)
+    }
+
+    @Test fun editWithAiFillsInTheFieldsAndSavesOnlyOnSave() {
+        var ai by mutableStateOf(AiViewModel.WorkoutEditState())
+        var asked: Pair<PlanWorkoutEntity, String>? = null
+        var saved: PlanWorkoutEntity? = null
+        rule.setContent {
+            HealthAnalyzerTheme {
+                PlanWorkoutDialog(
+                    initial = easyMonday, onSave = { saved = it }, onDismiss = {}, ai = ai,
+                    onAskAi = { _, draft, request -> asked = draft to request; ai = AiViewModel.WorkoutEditState(running = true) },
+                )
+            }
+        }
+        // The request goes out with what is in the fields, saved or not.
+        rule.onNodeWithTag("plan_edit_title").performTextClearance()
+        rule.onNodeWithTag("plan_edit_title").performTextInput("Easy run")
+        rule.onNodeWithTag("plan_edit_ai").performClick()
+        rule.onNodeWithTag("plan_edit_ai_send").assertIsNotEnabled()
+        rule.onNodeWithTag("plan_edit_ai_request").performTextInput("Make it a tempo run")
+        rule.onNodeWithTag("plan_edit_ai_send").performClick()
+        assertEquals(easyMonday.copy(title = "Easy run") to "Make it a tempo run", asked)
+        rule.onNodeWithTag("plan_edit_save").assertIsNotEnabled()
+
+        val changed = easyMonday.copy(type = "TEMPO", title = "Tempo 5 km", distanceKm = 5f, durationMin = 30, target = "HR 160", notes = "Steady")
+        ai = AiViewModel.WorkoutEditState(result = AiViewModel.WorkoutEditResult(changed, "Now a tempo run.", atMs = 1))
+        rule.onNodeWithTag("plan_edit_title").assertTextContains("Tempo 5 km")
+        assertEquals(null, saved)
+        rule.onNodeWithTag("plan_edit_save").performClick()
+        assertEquals(changed, saved)
     }
 
     @Test fun editDialogRefusesADistanceTooLargeToStore() {
