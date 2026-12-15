@@ -68,4 +68,28 @@ class RunChartDataTest {
         assertEquals(150.0, data.valueAt(RunSeries.HEART_RATE, 120.0)!!, 1e-6)
         assertNull(data.valueAt(RunSeries.HEART_RATE, 550.0))
     }
+
+    @Test fun watchHrCarriesOnWhereStrapDroppedOut() {
+        // Strap lost contact from 200 to 300 s: those samples hold the watch's own reading.
+        val merged = samples(0..600 step 5).map {
+            if ((it.t - start) / 1000 in 200..300) it.copy(hr = 140f) else it.copy(hrFromStrap = true, watchHr = 140f)
+        }
+        val data = RunChartData.build(run(600), merged, emptyList())
+        assertEquals(1, data.series.getValue(RunSeries.WATCH_HR).size)
+        assertEquals(140.0, data.valueAt(RunSeries.WATCH_HR, 250.0)!!, 1e-6)
+    }
+
+    @Test fun strapPauseFillKeepsHeartRateLineUnbroken() {
+        // Watch paused from 200 to 320 s; the strap kept recording (as StrapMerge fills it).
+        val watch = (samples(0..200 step 5) + samples(320..600 step 5)).map { it.copy(hrFromStrap = true, watchHr = 140f) }
+        val fill = (203..317).map {
+            Sample(t = start + it * 1000L, hr = 110f, cadence = null, speed = null, power = null, hrFromStrap = true, strapOnly = true)
+        }
+        val data = RunChartData.build(run(600), (watch + fill).sortedBy { it.t }, emptyList())
+        assertEquals(1, data.series.getValue(RunSeries.HEART_RATE).size)
+        assertEquals(110.0, data.valueAt(RunSeries.HEART_RATE, 260.0)!!, 1e-6)
+        // Pace and the watch's line still break: neither had anything while paused.
+        assertEquals(2, data.series.getValue(RunSeries.PACE).size)
+        assertEquals(2, data.series.getValue(RunSeries.WATCH_HR).size)
+    }
 }

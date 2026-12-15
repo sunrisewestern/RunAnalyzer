@@ -89,11 +89,13 @@ object StrapMerge {
             minHeartRate = values.min(),
             heartRateSource = (usable.firstOrNull { !it.phoneCopy } ?: usable.first()).deviceName,
         )
-        val samples = if (run.samples.isEmpty()) {
-            points.map { (t, bpm) -> Sample(t = t, hr = bpm, cadence = null, speed = null, power = null, hrFromStrap = true) }
+        // What an earlier merge added from the strap alone (pauses, a run without samples) is made again below.
+        val watchSamples = run.samples.filterNot { it.strapOnly == true }
+        val samples = if (watchSamples.isEmpty()) {
+            points.map { (t, bpm) -> Sample(t = t, hr = bpm, cadence = null, speed = null, power = null, hrFromStrap = true, strapOnly = true) }
         } else {
             val tolerance = maxOf(2 * intervalMs, MIN_TOLERANCE_MS)
-            run.samples.map { sample ->
+            val replaced = watchSamples.map { sample ->
                 // A run merged before keeps the watch's reading in watchHr.
                 val watch = if (sample.hrFromStrap == true) sample.watchHr else sample.hr
                 val fromStrap = nearest(points, sample.t, tolerance)
@@ -104,9 +106,41 @@ object StrapMerge {
                     sample.copy(hr = fromStrap, hrFromStrap = true, watchHr = watch)
                 }
             }
+            (replaced + pauseFill(points, replaced.map { it.t }, startMs, endMs)).sortedBy { it.t }
         }
         return run.copy(run = merged.copy(sampleCount = samples.size), samples = samples)
     }
+
+    /**
+     * Strap readings where the watch logged nothing for more than [FILL_GAP_MS] (it logs nothing
+     * while paused), as samples of their own, so the heart rate carries on through a stop. Readings
+     * within [FILL_MARGIN_MS] of a watch sample are left out: that sample has the strap's reading.
+     * [points] must be sorted by time.
+     */
+    internal fun pauseFill(points: List<Pair<Long, Float>>, sampleTimes: List<Long>, startMs: Long, endMs: Long): List<Sample> {
+        // A gap runs between watch samples, or from the run's own start or to its end where the watch has none.
+        val times = sampleTimes.distinct().sorted()
+        val bounds = buildList {
+            if (times.none { it <= startMs }) add(Bound(startMs, isSample = false))
+            times.forEach { add(Bound(it, isSample = true)) }
+            if (times.none { it >= endMs }) add(Bound(endMs, isSample = false))
+        }
+        return bounds.zipWithNext()
+            .filter { (from, to) -> to.t - from.t > FILL_GAP_MS }
+            .flatMap { (from, to) ->
+                // The run's own start and end need no margin.
+                val first = if (from.isSample) from.t + FILL_MARGIN_MS + 1 else from.t
+                val last = if (to.isSample) to.t - FILL_MARGIN_MS - 1 else to.t
+                val firstIndex = points.binarySearch { it.first.compareTo(first) }.let { if (it >= 0) it else -it - 1 }
+                (firstIndex until points.size).asSequence()
+                    .map { points[it] }
+                    .takeWhile { it.first <= last }
+                    .map { (t, bpm) -> Sample(t = t, hr = bpm, cadence = null, speed = null, power = null, hrFromStrap = true, strapOnly = true) }
+                    .toList()
+            }
+    }
+
+    private data class Bound(val t: Long, val isSample: Boolean)
 
     /**
      * Readings between [startMs] and [endMs], oldest first. The strap's own recordings win; a phone
@@ -157,6 +191,12 @@ object StrapMerge {
     }
 
     private const val MIN_TOLERANCE_MS = 2_500L
+
+    /** A watch log gap longer than this is a pause (as in RunAnalysis), filled from the strap. */
+    internal const val FILL_GAP_MS = 10_000L
+
+    /** How close to a watch sample a reading must be to count as already used by it, for 1 s and 5 s straps alike. */
+    private const val FILL_MARGIN_MS = 2_500L
 }
 
 /**

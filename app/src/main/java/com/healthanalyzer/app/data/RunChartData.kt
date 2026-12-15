@@ -56,13 +56,16 @@ class RunChartData(
                 value(sample)?.takeIf { it.isFinite() }?.let { SeriesPoint((sample.t - startMs) / 1000.0, it) }
             }
 
+            // In a run with strap heart rate, a sample the strap didn't replace holds the watch's own reading.
+            val strapMerged = sorted.any { it.hrFromStrap == true }
             val raw = mapOf(
                 RunSeries.PACE to fromSamples { sample ->
                     sample.speed?.takeIf { it > 0f }?.let { 1000.0 / it }?.takeIf { it <= SLOWEST_PACE }
                 },
                 RunSeries.HEART_RATE to fromSamples { sample -> sample.hr?.takeIf { it in validHr }?.toDouble() },
-                RunSeries.WATCH_HR to fromSamples { sample ->
-                    sample.watchHr?.takeIf { sample.hrFromStrap == true && it in validHr }?.toDouble()
+                RunSeries.WATCH_HR to if (!strapMerged) emptyList() else fromSamples { sample ->
+                    val watch = if (sample.hrFromStrap == true) sample.watchHr else sample.hr
+                    watch?.takeIf { it in validHr }?.toDouble()
                 },
                 RunSeries.CADENCE to fromSamples { sample -> sample.cadence?.takeIf { it > 0f }?.toDouble() },
                 RunSeries.ELEVATION to route.sortedBy { it.t }.mapNotNull { point ->

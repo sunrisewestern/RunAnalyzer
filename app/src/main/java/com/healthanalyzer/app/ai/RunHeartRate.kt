@@ -57,8 +57,11 @@ object RunHeartRate {
 
     private val VALID_BPM = StrapRecordingEntity.MIN_BPM.toFloat()..StrapRecordingEntity.MAX_BPM.toFloat()
 
-    /** One second of the run with heart rate: its readings averaged, and whether most were the strap's. */
-    internal data class Second(val sec: Long, val bpm: Double, val fromStrap: Boolean)
+    /**
+     * One second of the run with heart rate: its readings averaged, whether most were the strap's,
+     * and whether all were the strap's from where the watch logged nothing (a pause, see StrapMerge.pauseFill).
+     */
+    internal data class Second(val sec: Long, val bpm: Double, val fromStrap: Boolean, val strapOnly: Boolean = false)
 
     /**
      * Plausible heart-rate readings grouped per second of elapsed time. Samsung logs heart-rate
@@ -70,7 +73,12 @@ object RunHeartRate {
             .groupBy { elapsedSec(it.t, runStartMs) }
             .toSortedMap()
             .map { (sec, group) ->
-                Second(sec, group.map { it.hr!!.toDouble() }.average(), group.count { it.hrFromStrap == true } * 2 >= group.size)
+                Second(
+                    sec,
+                    group.map { it.hr!!.toDouble() }.average(),
+                    group.count { it.hrFromStrap == true } * 2 >= group.size,
+                    group.all { it.strapOnly == true },
+                )
             }
 
     fun source(run: RunEntity, samples: List<Sample>): Source = source(run, samples, perSecond(samples, run.startEpochMs))
@@ -159,7 +167,8 @@ object RunHeartRate {
         if (seconds.size < MIN_READINGS) return null
         val gaps = seconds.zipWithNext { a, b -> b.sec - a.sec }.sorted()
         val recordedEverySec = if (gaps.isEmpty()) 1L else gaps[gaps.size / 2]
-        // Rows are counted where there is heart rate, so a long pause doesn't coarsen the table.
+        // Rows are counted where there is heart rate, so a long pause doesn't coarsen the table
+        // (unless a chest strap recorded through it: then its heart rate is part of the table).
         fun rows(step: Int) = seconds.zipWithNext().count { (a, b) -> a.sec / step != b.sec / step } + 1
         val step = (STEPS.asSequence() + generateSequence(600) { it + 300 })
             .first { it >= recordedEverySec * 0.9 && rows(it) <= maxRows }
@@ -181,6 +190,7 @@ object RunHeartRate {
             var hrSum = 0.0
             var hrCount = 0
             var watchCount = 0
+            var movingCount = 0
             var speedSum = 0.0
             var speedCount = 0
             var lastSpeedSec = 0L
@@ -192,6 +202,7 @@ object RunHeartRate {
             bucket.hrSum += second.bpm
             bucket.hrCount++
             if (!second.fromStrap) bucket.watchCount++
+            if (!second.strapOnly) bucket.movingCount++
         }
         for (sample in speedRows) {
             val sec = elapsedSec(sample.t, runStartMs)
@@ -224,8 +235,9 @@ object RunHeartRate {
             buckets.forEach { (index, bucket) ->
                 bucket.distance?.let { lastDistance = it }
                 val ownSpeed = if (bucket.speedCount > 0) bucket.speedSum / bucket.speedCount else null
-                // A bucket between offset speed rows takes the last speed, unless the runner had stopped.
-                val speed = ownSpeed ?: lastSpeed?.takeIf { index * step - lastSpeedSec <= MAX_GAP_SEC }
+                // A bucket between offset speed rows takes the last speed, unless the runner had stopped
+                // (a chest strap's readings from a pause, or a gap since the last speed row).
+                val speed = ownSpeed ?: lastSpeed?.takeIf { bucket.movingCount > 0 && index * step - lastSpeedSec <= MAX_GAP_SEC }
                 if (ownSpeed != null) {
                     lastSpeed = ownSpeed
                     lastSpeedSec = bucket.lastSpeedSec

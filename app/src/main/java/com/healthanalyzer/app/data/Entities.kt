@@ -107,6 +107,11 @@ data class Sample(
     val hrFromStrap: Boolean? = null,
     /** Where [hrFromStrap]: the watch's own reading at this time, null when it had none. */
     val watchHr: Float? = null,
+    /**
+     * True for a chest strap's reading added where the watch logged nothing, such as a pause (see
+     * StrapMerge.pauseFill): it holds only [hr], and the runner wasn't moving.
+     */
+    val strapOnly: Boolean? = null,
 )
 
 /** One GPS point from ExerciseSession.route. */

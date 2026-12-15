@@ -60,7 +60,7 @@ object RunAnalysis {
         totalDistanceM: Float? = null,
         splitM: Double = 1000.0,
     ): RunBreakdown {
-        val sorted = samples.sortedBy { it.t }
+        val sorted = movingSamples(samples)
         val scale = totalDistanceM
             ?.takeIf { it > 0 }
             ?.let { total -> integratedDistance(sorted).takeIf { it > 0 }?.let { total / it } }
@@ -164,7 +164,7 @@ object RunAnalysis {
 
     /** Pace and heart rate for the first and second half of the moving time (pauses left out). */
     fun halves(samples: List<Sample>, totalDistanceM: Float? = null): Pair<HalfSummary, HalfSummary>? {
-        val sorted = samples.sortedBy { it.t }
+        val sorted = movingSamples(samples)
         val speedRows = sorted.filter { it.speed != null }
         if (speedRows.size < 20) return null
         val raw = integratedDistance(sorted)
@@ -215,6 +215,12 @@ object RunAnalysis {
         val s = sec % 60
         return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
     }
+
+    /**
+     * [samples] by time, without a chest strap's readings from where the watch logged nothing (see
+     * StrapMerge.pauseFill): the runner wasn't moving, so they stay out of splits, halves and pauses.
+     */
+    private fun movingSamples(samples: List<Sample>) = samples.filter { it.strapOnly != true }.sortedBy { it.t }
 
     /** Rows arrive about once a second while recording; a longer gap is a pause. */
     private const val MAX_GAP_SEC = 10.0

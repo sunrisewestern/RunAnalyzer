@@ -63,4 +63,43 @@ class RunBreakdownTest {
         assertEquals(150.0, a.meanHeartRate, 0.5)
         assertEquals(120.0, b.meanHeartRate, 0.5)
     }
+
+    @Test fun strapReadingsDuringPauseStayOutOfSplits() {
+        val watch = samples(firstSec = 200, pauseSec = 60, secondSec = 400)
+        // The strap kept recording through the pause, at a resting 100 bpm.
+        val fill = (203..257).map { Sample(t = it * 1000L, hr = 100f, cadence = null, speed = null, power = null, hrFromStrap = true, strapOnly = true) }
+        val plain = RunAnalysis.breakdown(watch)
+        val filled = RunAnalysis.breakdown((watch + fill).sortedBy { it.t })
+        assertEquals(plain.splits.map { it.meanHeartRate }, filled.splits.map { it.meanHeartRate })
+        assertEquals(plain.splits.map { it.maxHeartRate }, filled.splits.map { it.maxHeartRate })
+        assertEquals(plain.pauses, filled.pauses)
+    }
+
+    private fun strapOnly(fromSec: Int, toSec: Int, bpm: Float) =
+        (fromSec..toSec).map { Sample(t = it * 1000L, hr = bpm, cadence = null, speed = null, power = null, hrFromStrap = true, strapOnly = true) }
+
+    @Test fun strapReadingsBeforeStartAndAfterStopStayOutOfSplits() {
+        val watch = samples(firstSec = 400, pauseSec = 0, secondSec = 400).map { it.copy(t = it.t + 60_000) }
+        // Standing for a minute before the watch logged anything, and three minutes after it stopped.
+        val filled = (watch + strapOnly(0, 57, 90f) + strapOnly(864, 1040, 100f)).sortedBy { it.t }
+        val plain = RunAnalysis.breakdown(watch)
+        assertEquals(plain.splits.map { it.meanHeartRate }, RunAnalysis.breakdown(filled).splits.map { it.meanHeartRate })
+    }
+
+    @Test fun pauseHeartRateAfterIsFromTheRestart() {
+        // 60 s pause after 200 s; the strap read 152 until 210 s, then lost contact.
+        val watch = samples(firstSec = 200, pauseSec = 60, secondSec = 400)
+            .filterNot { it.t == 260_000L } // the restart's speed row comes before its heart rate
+        val restartHr = Sample(t = 260_800, hr = 105f, cadence = null, speed = null, power = null)
+        val filled = (watch + strapOnly(203, 210, 152f) + restartHr).sortedBy { it.t }
+        assertEquals(105f, RunAnalysis.breakdown(filled).pauses.single().hrAfter!!, 0f)
+    }
+
+    @Test fun halvesLeaveStrapPauseReadingsOut() {
+        val watch = samples(firstSec = 300, pauseSec = 600, secondSec = 300)
+        val filled = (watch + strapOnly(303, 897, 90f)).sortedBy { it.t }
+        val (a, b) = RunAnalysis.halves(filled)!!
+        assertEquals(150.0, a.meanHeartRate, 0.5)
+        assertEquals(120.0, b.meanHeartRate, 0.5)
+    }
 }

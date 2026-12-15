@@ -8,7 +8,10 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,25 +40,28 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PointMode
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.healthanalyzer.app.data.HeartRateComparison
 import com.healthanalyzer.app.data.RunChartData
 import com.healthanalyzer.app.data.RunSeries
 import com.healthanalyzer.app.data.SeriesPoint
 import com.healthanalyzer.app.ui.theme.AiPurple
-import com.healthanalyzer.app.ui.theme.GarminBlue
 import com.healthanalyzer.app.ui.theme.PulseCoral
 import com.healthanalyzer.app.ui.theme.RunnerTealDark
 
@@ -68,37 +74,48 @@ private val ZoneColors = listOf(
     Color(0xFFE53935),
 )
 
-private val ElevationColor = Color(0xFF8D9AA5)
+private val ElevationColor = Color(0xFF5DB82A)
+private val CadenceColor = Color(0xFFE356E8)
 
 private fun seriesColor(kind: RunSeries): Color = when (kind) {
     RunSeries.PACE -> RunnerTealDark
     RunSeries.HEART_RATE -> PulseCoral
     RunSeries.WATCH_HR -> AiPurple
     RunSeries.ELEVATION -> ElevationColor
-    RunSeries.CADENCE -> GarminBlue
+    RunSeries.CADENCE -> CadenceColor
 }
+
+/** Axis columns left of the plot and right of it, outermost first on the left, innermost first on the right. */
+private val LeftUnits = listOf(RunSeries.PACE.unit, RunSeries.ELEVATION.unit)
+private val RightUnits = listOf(RunSeries.CADENCE.unit, RunSeries.HEART_RATE.unit)
+
+/** Drawn first to last: filled areas behind, heart rate on top. */
+private val DrawOrder = listOf(RunSeries.ELEVATION, RunSeries.PACE, RunSeries.CADENCE, RunSeries.WATCH_HR, RunSeries.HEART_RATE)
 
 /** One line under the chart: a series' average and best (or highest) value. */
 data class SeriesSummary(val averageLabel: String, val average: String, val maxLabel: String, val max: String)
 
 /**
- * Run detail chart: pick up to two series with the chips; the first is scaled on the left axis,
- * the second on the right (series with the same unit share one scale). Heart rate is coloured by
- * zone when [zoneStarts] (bpm where zones 2–5 begin) is known. Tap or drag to read values.
+ * Run detail chart: any number of series at once, picked with the chips (all but the watch's
+ * heart rate to start with). Each unit has its own scale and a labelled axis column: pace and
+ * elevation on the left, cadence and heart rate on the right. Heart rate is coloured by zone when
+ * [zoneStarts] (bpm where zones 2–5 begin) is known. Tap or drag to read values.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RunChartCard(
     data: RunChartData,
     zoneStarts: List<Float>?,
     summaries: Map<RunSeries, SeriesSummary>,
-    initial: List<RunSeries> = listOf(RunSeries.PACE, RunSeries.HEART_RATE),
+    initial: List<RunSeries> = RunSeries.entries - RunSeries.WATCH_HR,
 ) {
     val available = data.available
     if (available.isEmpty()) return
     var selectedNames by rememberSaveable(data) {
         mutableStateOf(initial.filter { it in available }.ifEmpty { available.take(1) }.map { it.name })
     }
-    val selected = selectedNames.map { RunSeries.valueOf(it) }
+    // A restored choice can name series this run no longer has.
+    val selected = available.filter { it.name in selectedNames }.ifEmpty { available.take(1) }
     var cursorSec by remember(data) { mutableStateOf<Double?>(null) }
 
     Card(
@@ -118,18 +135,31 @@ fun RunChartCard(
                     FilterChip(
                         selected = isOn,
                         onClick = {
+                            // From what is shown, so a restored choice naming other series doesn't linger.
+                            val shown = selected.map { it.name }
                             selectedNames = when {
-                                isOn && selected.size > 1 -> selectedNames - kind.name
-                                isOn -> selectedNames
-                                // Two at most: the newest replaces the oldest.
-                                else -> (selectedNames + kind.name).takeLast(2)
+                                !isOn -> shown + kind.name
+                                // The last one stays: the chart always shows something.
+                                selected.size > 1 -> shown - kind.name
+                                else -> shown
                             }
                         },
                         label = { Text(kind.label) },
+                        leadingIcon = if (isOn) {
+                            { CheckDot(color) }
+                        } else {
+                            null
+                        },
                         shape = RoundedCornerShape(20.dp),
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = color.copy(alpha = 0.15f),
                             selectedLabelColor = color,
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = isOn,
+                            selectedBorderColor = color,
+                            selectedBorderWidth = 1.5.dp,
                         ),
                         modifier = Modifier.testTag("runChartChip_${kind.name}"),
                     )
@@ -137,7 +167,7 @@ fun RunChartCard(
             }
 
             Column(Modifier.padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     selected.forEach { kind -> LegendDot(kind, zoneStarts) }
                 }
                 Readout(data, selected, cursorSec)
@@ -148,6 +178,20 @@ fun RunChartCard(
                 }
             }
         }
+    }
+}
+
+/** A filled circle with a white tick: the mark on a selected chip. */
+@Composable
+private fun CheckDot(color: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        drawCircle(color)
+        val tick = Path().apply {
+            moveTo(size.width * 0.28f, size.height * 0.52f)
+            lineTo(size.width * 0.44f, size.height * 0.68f)
+            lineTo(size.width * 0.73f, size.height * 0.36f)
+        }
+        drawPath(tick, Color.White, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
 }
 
@@ -219,6 +263,7 @@ private class Scale(val lo: Double, val hi: Double, val inverted: Boolean) {
 
 private fun scaleFor(kinds: List<RunSeries>, data: RunChartData): Scale {
     val values = kinds.flatMap { kind -> data.points(kind).map { it.value } }.sorted()
+    if (values.isEmpty()) return Scale(0.0, 1.0, inverted = false)
     // Pace outliers (GPS jumps, walking) would squash the rest: use the 2nd–98th percentile.
     val trim = kinds.any { it == RunSeries.PACE } && values.size >= 50
     var lo = if (trim) values[(values.size * 0.02).toInt()] else values.first()
@@ -230,6 +275,66 @@ private fun scaleFor(kinds: List<RunSeries>, data: RunChartData): Scale {
     return Scale(lo, hi, inverted = kinds.any { it == RunSeries.PACE })
 }
 
+/** One unit's labels beside the plot: its unit on top, then its value at each grid line. */
+private class AxisColumn(val unit: String, val onLeft: Boolean, val labels: List<String>, val width: Float, val offset: Float)
+
+/**
+ * The axis columns for [units] (one scale each), laid out from the plot's outer edges: left ones
+ * from x = 0, right ones ending at the right edge. Also returns the space each side takes.
+ */
+private fun axisColumns(
+    units: List<String>,
+    scales: Map<String, Scale>,
+    gridLines: Int,
+    paint: android.graphics.Paint,
+    gapPx: Float,
+): Triple<List<AxisColumn>, Float, Float> {
+    fun labelsFor(unit: String) = (0 until gridLines).map { i ->
+        val value = scales.getValue(unit).valueAt(i / (gridLines - 1f))
+        if (unit == RunSeries.PACE.unit) paceLabel(value) else "%.0f".format(value)
+    }
+    fun widthOf(unit: String, labels: List<String>) = (labels + unit).maxOf { paint.measureText(it) }
+
+    val columns = mutableListOf<AxisColumn>()
+    var left = 0f
+    LeftUnits.filter { it in units }.forEach { unit ->
+        val labels = labelsFor(unit)
+        val width = widthOf(unit, labels)
+        columns += AxisColumn(unit, onLeft = true, labels = labels, width = width, offset = left)
+        left += width + gapPx
+    }
+    // Right columns: offset counts from the plot's right edge to the column's right edge.
+    val right = RightUnits.filter { it in units }.reversed().fold(0f) { used, unit ->
+        val labels = labelsFor(unit)
+        val width = widthOf(unit, labels)
+        columns += AxisColumn(unit, onLeft = false, labels = labels, width = width, offset = used)
+        used + width + gapPx
+    }
+    return Triple(columns, maxOf(left, gapPx), maxOf(right, gapPx))
+}
+
+/**
+ * The axis columns that fit [widthPx]: every unit's, or when they would take more than
+ * [MAX_AXIS_SHARE] of the width, only the outermost on each side, or none.
+ */
+private fun fittingAxisColumns(
+    units: List<String>,
+    scales: Map<String, Scale>,
+    gridLines: Int,
+    paint: android.graphics.Paint,
+    gapPx: Float,
+    widthPx: Float,
+): Triple<List<AxisColumn>, Float, Float> {
+    val outermost = listOfNotNull(LeftUnits.firstOrNull { it in units }, RightUnits.lastOrNull { it in units })
+    return listOf(units, outermost, emptyList())
+        .map { shown -> axisColumns(shown, scales, gridLines, paint, gapPx) }
+        .firstOrNull { (_, left, right) -> left + right <= widthPx * MAX_AXIS_SHARE }
+        ?: Triple(emptyList(), gapPx, gapPx)
+}
+
+/** Most of the chart's width the axis columns may take; the rest is for the plot. */
+private const val MAX_AXIS_SHARE = 0.45f
+
 @Composable
 private fun SeriesPlot(
     data: RunChartData,
@@ -238,66 +343,109 @@ private fun SeriesPlot(
     cursorSec: Double?,
     onCursor: (Double) -> Unit,
 ) {
+    // The width is known before the first frame, so the axis columns don't appear a frame late.
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val widthPx = constraints.maxWidth.toFloat()
+        Column { SeriesPlotContent(data, selected, zoneStarts, cursorSec, onCursor, widthPx) }
+    }
+}
+
+@Composable
+private fun SeriesPlotContent(
+    data: RunChartData,
+    selected: List<RunSeries>,
+    zoneStarts: List<Float>?,
+    cursorSec: Double?,
+    onCursor: (Double) -> Unit,
+    widthPx: Float,
+) {
     val grid = MaterialTheme.colorScheme.outlineVariant
     val ink = MaterialTheme.colorScheme.onSurfaceVariant
     val labelStyle = MaterialTheme.typography.labelSmall
     val density = LocalDensity.current
-    val leftPad = with(density) { 46.dp.toPx() }
-    val rightPad = with(density) { 34.dp.toPx() }
-    val topPad = with(density) { 10.dp.toPx() }
+    val textSizePx = with(density) { labelStyle.fontSize.toPx() }
+    val gapPx = with(density) { 8.dp.toPx() }
+    val gridLines = 6
 
-    // Series with one unit share a scale; the first selected unit labels the left axis, the other the right.
+    // Series with one unit share a scale; each unit gets its own axis column where there is room.
     val units = selected.map { it.unit }.distinct()
-    val scales = units.associateWith { unit -> scaleFor(selected.filter { it.unit == unit }, data) }
-    val gridLines = 5
+    val scales = remember(data, selected) { units.associateWith { unit -> scaleFor(selected.filter { it.unit == unit }, data) } }
+    val paint = remember(textSizePx, ink) {
+        android.graphics.Paint().apply {
+            color = ink.toArgb()
+            textSize = textSizePx
+            isAntiAlias = true
+        }
+    }
+    val (columns, leftPad, rightPad) = remember(scales, paint, gapPx, widthPx) {
+        fittingAxisColumns(units, scales, gridLines, paint, gapPx, widthPx)
+    }
+    // Unit names above the top grid line, with room for that line's labels.
+    val headerPx = textSizePx * 2.6f
+    val labelLift = textSizePx * 0.35f
+    val axisDescription = buildString {
+        append("Run chart of ${selected.joinToString(", ") { it.label }}")
+        columns.filter { it.onLeft }.takeIf { it.isNotEmpty() }?.let { left -> append("; left axis ${left.joinToString(", ") { it.unit }}") }
+        columns.filter { !it.onLeft }.takeIf { it.isNotEmpty() }?.let { right ->
+            append("; right axis ${right.reversed().joinToString(", ") { it.unit }}")
+        }
+    }
 
-    fun secAt(x: Float, width: Float) = ((x - leftPad) / (width - leftPad - rightPad)).coerceIn(0f, 1f) * data.durationSec
+    fun secAt(x: Float, width: Float): Double {
+        val plotWidth = width - leftPad - rightPad
+        if (plotWidth <= 0f) return 0.0
+        return ((x - leftPad) / plotWidth).coerceIn(0f, 1f) * data.durationSec
+    }
 
     Canvas(
-        Modifier.fillMaxWidth().height(200.dp).testTag("runChartPlot")
-            .pointerInput(data) { detectTapGestures { onCursor(secAt(it.x, size.width.toFloat())) } }
-            .pointerInput(data) {
+        Modifier.fillMaxWidth().height(260.dp).testTag("runChartPlot")
+            .semantics { contentDescription = axisDescription }
+            .pointerInput(data, leftPad, rightPad) { detectTapGestures { onCursor(secAt(it.x, size.width.toFloat())) } }
+            .pointerInput(data, leftPad, rightPad) {
                 detectHorizontalDragGestures { change, _ -> onCursor(secAt(change.position.x, size.width.toFloat())) }
             },
     ) {
+        val topPad = headerPx
         val plotW = size.width - leftPad - rightPad
-        val plotH = size.height - topPad
+        // A little room below, so the bottom line and dots aren't cut off.
+        val plotH = size.height - topPad - 3.dp.toPx()
+        if (plotW <= 0f || plotH <= 0f) return@Canvas
         fun x(sec: Double) = leftPad + (sec / data.durationSec).toFloat() * plotW
         fun y(scale: Scale, value: Double) = topPad + scale.fraction(value) * plotH
-        val paint = android.graphics.Paint().apply {
-            color = ink.toArgb()
-            textSize = labelStyle.fontSize.toPx()
-            isAntiAlias = true
-        }
+        val native = drawContext.canvas.nativeCanvas
 
-        // Even grid lines, each axis labelled with its own value at that height.
-        for (i in 0 until gridLines) {
-            val fraction = i / (gridLines - 1f)
-            val yy = topPad + fraction * plotH
-            drawLine(grid, Offset(leftPad, yy), Offset(size.width - rightPad, yy), 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)))
-            units.forEachIndexed { index, unit ->
-                val kind = selected.first { it.unit == unit }
-                val value = scales.getValue(unit).valueAt(fraction)
-                val label = if (kind == RunSeries.PACE) paceLabel(value) else "%.0f".format(value)
-                paint.textAlign = if (index == 0) android.graphics.Paint.Align.LEFT else android.graphics.Paint.Align.RIGHT
-                val labelX = if (index == 0) 0f else size.width
-                drawContext.canvas.nativeCanvas.drawText(label, labelX, yy + 4 * density.density, paint)
+        // Each column: its unit on top, then its own value at every grid line.
+        columns.forEach { column ->
+            paint.textAlign = if (column.onLeft) android.graphics.Paint.Align.LEFT else android.graphics.Paint.Align.RIGHT
+            val labelX = if (column.onLeft) column.offset else size.width - column.offset
+            native.drawText(column.unit, labelX, textSizePx, paint)
+            column.labels.forEachIndexed { i, label ->
+                val yy = topPad + i / (gridLines - 1f) * plotH
+                // Above the line, so the bottom one stays inside the chart.
+                native.drawText(label, labelX, yy - labelLift, paint)
             }
         }
+        for (i in 0 until gridLines) {
+            val yy = topPad + i / (gridLines - 1f) * plotH
+            drawLine(grid, Offset(leftPad, yy), Offset(size.width - rightPad, yy), 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)))
+        }
 
-        // Pace and elevation as filled areas first, then lines on top.
-        val order = selected.sortedBy { if (it == RunSeries.PACE || it == RunSeries.ELEVATION) 0 else 1 }
-        order.forEach { kind ->
-            val scale = scales.getValue(kind.unit)
-            val color = seriesColor(kind)
-            data.series[kind].orEmpty().forEach { segment ->
-                if (kind == RunSeries.PACE || kind == RunSeries.ELEVATION) {
-                    drawArea(segment, ::x, { y(scale, it) }, topPad + plotH, color)
-                }
-                if (kind == RunSeries.HEART_RATE && zoneStarts != null) {
-                    drawZoneLine(segment, ::x, { y(scale, it) }, zoneStarts)
-                } else {
-                    drawSeriesLine(segment, ::x, { y(scale, it) }, color)
+        // Series stay inside the plot, clear of the axis columns.
+        clipRect(left = leftPad, top = topPad - 4.dp.toPx(), right = size.width - rightPad, bottom = size.height) {
+            DrawOrder.filter { it in selected }.forEach { kind ->
+                val scale = scales.getValue(kind.unit)
+                val color = seriesColor(kind)
+                data.series[kind].orEmpty().forEach { segment ->
+                    when {
+                        kind == RunSeries.PACE || kind == RunSeries.ELEVATION -> {
+                            drawArea(segment, ::x, { y(scale, it) }, topPad + plotH, color)
+                            // Thinner than heart rate, which is drawn over them.
+                            drawSeriesLine(segment, ::x, { y(scale, it) }, color, width = 1.5.dp)
+                        }
+                        kind == RunSeries.CADENCE -> drawDots(segment, ::x, { y(scale, it) }, color)
+                        kind == RunSeries.HEART_RATE && zoneStarts != null -> drawZoneLine(segment, ::x, { y(scale, it) }, zoneStarts)
+                        else -> drawSeriesLine(segment, ::x, { y(scale, it) }, color)
+                    }
                 }
             }
         }
@@ -312,12 +460,14 @@ private fun SeriesPlot(
         }
     }
     // Time along the bottom: start, thirds, end.
-    Row(Modifier.fillMaxWidth().padding(start = 46.dp, end = 34.dp)) {
+    Row(Modifier.fillMaxWidth().padding(start = with(density) { leftPad.toDp() }, end = with(density) { rightPad.toDp() })) {
         listOf(0.0, 1 / 3.0, 2 / 3.0, 1.0).forEachIndexed { index, fraction ->
             Text(
                 HeartRateComparison.clock((data.durationSec * fraction).toLong()),
                 style = labelStyle,
                 color = ink,
+                maxLines = 1,
+                softWrap = false,
                 textAlign = when (index) {
                     0 -> TextAlign.Start
                     3 -> TextAlign.End
@@ -327,6 +477,11 @@ private fun SeriesPlot(
             )
         }
     }
+}
+
+/** Cadence as Samsung Health draws it: a dot per point. */
+private fun DrawScope.drawDots(segment: List<SeriesPoint>, x: (Double) -> Float, y: (Double) -> Float, color: Color) {
+    drawPoints(segment.map { Offset(x(it.sec), y(it.value)) }, PointMode.Points, color, strokeWidth = 3.dp.toPx(), cap = StrokeCap.Round)
 }
 
 private fun DrawScope.drawArea(
@@ -346,13 +501,19 @@ private fun DrawScope.drawArea(
     drawPath(path, Brush.verticalGradient(listOf(color.copy(alpha = 0.28f), color.copy(alpha = 0.04f))))
 }
 
-private fun DrawScope.drawSeriesLine(segment: List<SeriesPoint>, x: (Double) -> Float, y: (Double) -> Float, color: Color) {
+private fun DrawScope.drawSeriesLine(
+    segment: List<SeriesPoint>,
+    x: (Double) -> Float,
+    y: (Double) -> Float,
+    color: Color,
+    width: Dp = 2.dp,
+) {
     if (segment.size < 2) return
     val path = Path()
     segment.forEachIndexed { i, point ->
         if (i == 0) path.moveTo(x(point.sec), y(point.value)) else path.lineTo(x(point.sec), y(point.value))
     }
-    drawPath(path, color, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+    drawPath(path, color, style = Stroke(width.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
 }
 
 /** Heart rate drawn piece by piece in the colour of its zone. */

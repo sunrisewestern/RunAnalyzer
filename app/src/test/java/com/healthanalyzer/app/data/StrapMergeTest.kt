@@ -249,4 +249,110 @@ class StrapMergeTest {
         // The phone reading at 299.5 s rounds to the missing second and fills it; 300.5 s belongs to second 301.
         assertEquals(listOf(start + 299_500), points.filter { it.second == 140f }.map { it.first })
     }
+
+    /** Watch log with nothing between [fromSec] and [toSec] after the start (the watch was paused). */
+    private fun pausedWatchSamples(fromSec: Int, toSec: Int) =
+        watchSamples(tenMinutes).filter { (it.t - start) / 1000 <= fromSec || (it.t - start) / 1000 >= toSec }
+
+    @Test fun strapFillsWatchPause() {
+        val original = run(samples = pausedWatchSamples(200, 260))
+        val merged = StrapMerge.merge(original, listOf(strap(-60_000, 12 * 60) { 130 }))
+        // Readings more than 2.5 s from the watch samples at 200 s and 260 s: 203..257 s.
+        val fill = merged.samples.filter { it.t - start in 200_001 until 260_000 }
+        assertEquals((203..257).map { start + it * 1000L }, fill.map { it.t })
+        fill.forEach {
+            assertEquals(130f, it.hr)
+            assertEquals(true, it.hrFromStrap)
+            assertEquals(true, it.strapOnly)
+            assertNull(it.watchHr)
+            assertNull(it.speed)
+            assertNull(it.cadence)
+        }
+        assertEquals(original.samples.size + 55, merged.samples.size)
+        assertEquals(merged.samples.size, merged.run.sampleCount)
+        assertEquals(merged.samples.sortedBy { it.t }, merged.samples)
+    }
+
+    @Test fun shortWatchGapIsNotFilled() {
+        // 10 s between watch samples is not a pause.
+        val original = run(samples = pausedWatchSamples(200, 210))
+        val merged = StrapMerge.merge(original, listOf(strap(-60_000, 12 * 60)))
+        assertEquals(original.samples.size, merged.samples.size)
+    }
+
+    @Test fun pauseFillIsStableOnRemerge() {
+        val once = StrapMerge.merge(run(samples = pausedWatchSamples(200, 260)), listOf(strap(-60_000, 12 * 60) { 130 }))
+        val twice = StrapMerge.merge(once, listOf(strap(-60_000, 12 * 60) { 135 }))
+        assertEquals(once.samples.map { it.t }, twice.samples.map { it.t })
+        twice.samples.filter { it.t - start in 200_001 until 260_000 }.forEach {
+            assertEquals(135f, it.hr)
+            assertNull(it.watchHr)
+        }
+    }
+
+    @Test fun pauseFillWithoutStrapReadingIsDroppedOnRemerge() {
+        val once = StrapMerge.merge(run(samples = pausedWatchSamples(200, 260)), listOf(strap(-60_000, 12 * 60)))
+        // A later recording that lost contact through the pause.
+        val lostContact = strap(-60_000, 12 * 60) { if (it - 60 in 200..260) 0 else 150 }
+        val twice = StrapMerge.merge(once, listOf(lostContact))
+        assertEquals("Polar H10", twice.run.heartRateSource)
+        assertTrue(twice.samples.none { it.t - start in 200_001 until 260_000 })
+        assertEquals(twice.samples.size, twice.run.sampleCount)
+    }
+
+    @Test fun strapFillsWhereWatchStartsLate() {
+        // Watch log starts 30 s after the run's start.
+        val original = run(samples = watchSamples(tenMinutes).filter { it.t - start >= 30_000 })
+        val merged = StrapMerge.merge(original, listOf(strap(0, 601)))
+        // From the run's own start (no margin there) up to 2.5 s before the first watch sample.
+        assertEquals((0..27).map { start + it * 1000L }, merged.samples.filter { it.t - start < 30_000 }.map { it.t })
+    }
+
+    @Test fun fiveSecondStrapFillsPauseUpToItsEdges() {
+        val recording = StrapRecordingEntity.of("ABC123", "Polar H10", start, 5, List(121) { 130 }, nowMs = 0)
+        val merged = StrapMerge.merge(run(samples = pausedWatchSamples(200, 260)), listOf(recording))
+        // 2.5 s margin at the watch samples, as for a 1 s strap: 205..255 s.
+        assertEquals((205..255 step 5).map { start + it * 1000L }, merged.samples.filter { it.t - start in 200_001 until 260_000 }.map { it.t })
+    }
+
+    @Test fun mergeOrderDoesNotChangePauseFill() {
+        val phone = strap(-60_000, 12 * 60) { 140 }.let { it.copy(id = "${it.id}#phone", phoneCopy = true) }
+        val own = StrapRecordingEntity.of("ABC123", "Polar H10", start - 60_000, 5, List(145) { 150 }, nowMs = 0)
+        val paused = run(samples = pausedWatchSamples(200, 260))
+        val phoneFirst = StrapMerge.merge(StrapMerge.merge(paused, listOf(phone)), listOf(phone, own))
+        val together = StrapMerge.merge(paused, listOf(phone, own))
+        assertEquals(together.samples, phoneFirst.samples)
+    }
+
+    @Test fun phoneGapInPauseIsFilledOnceStrapArrives() {
+        // The phone lost the strap from 230 to 240 s, inside the pause; the strap's own recording has it.
+        val phone = strap(-60_000, 12 * 60) { if (it - 60 in 230..240) 0 else 140 }.let { it.copy(id = "${it.id}#phone", phoneCopy = true) }
+        val own = strap(-60_000, 12 * 60) { 150 }
+        val paused = run(samples = pausedWatchSamples(200, 260))
+        val merged = StrapMerge.merge(StrapMerge.merge(paused, listOf(phone)), listOf(phone, own))
+        assertEquals((203..257).map { start + it * 1000L }, merged.samples.filter { it.t - start in 200_001 until 260_000 }.map { it.t })
+    }
+
+    @Test fun watchRowWithoutValuesSurvivesRemerge() {
+        // Watch rows every 10 s, one at 200 s carrying nothing (e.g. a GPS-only record): not a pause to fill.
+        val watch = (0..600 step 10).map {
+            if (it == 200) Sample(t = start + it * 1000L, hr = null, cadence = null, speed = null, power = null)
+            else Sample(t = start + it * 1000L, hr = 120f, cadence = 170f, speed = 3.3f, power = null)
+        }
+        val once = StrapMerge.merge(run(samples = watch), listOf(strap(-60_000, 12 * 60)))
+        val twice = StrapMerge.merge(once, listOf(strap(-60_000, 12 * 60)))
+        assertEquals(once.samples, twice.samples)
+        assertTrue(twice.samples.none { it.strapOnly == true })
+        assertEquals(150f, twice.samples.single { it.t == start + 200_000 }.hr)
+    }
+
+    @Test fun runWithoutSamplesMergedInEitherOrderMatches() {
+        // Phone copy lost the strap from 200 to 230 s; the strap's own recording has every second.
+        val phone = strap(0, 601) { if (it in 200..230) 0 else 140 }.let { it.copy(id = "${it.id}#phone", phoneCopy = true) }
+        val own = strap(0, 601) { 150 }
+        val noSamples = run(samples = emptyList())
+        val phoneFirst = StrapMerge.merge(StrapMerge.merge(noSamples, listOf(phone)), listOf(phone, own))
+        assertEquals(StrapMerge.merge(noSamples, listOf(phone, own)).samples, phoneFirst.samples)
+        assertEquals(601, phoneFirst.samples.size)
+    }
 }

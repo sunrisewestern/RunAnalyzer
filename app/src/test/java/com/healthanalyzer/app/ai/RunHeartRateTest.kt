@@ -261,4 +261,15 @@ class RunHeartRateTest {
         assertNull(RunNotes.promptText(null))
         assertNull(RunNotes.promptText(" \n "))
     }
+
+    @Test
+    fun table_strapPauseRowsHaveNoPace() {
+        // Running 0-199 s, paused 200-259 s (the strap recorded on), running again from 260 s.
+        val watch = samples(400).filter { (it.t - start) / 1000 !in 200..259 }
+        val pause = (203..257).map { Sample(t = start + it * 1000L, hr = 110f, cadence = null, speed = null, power = null, hrFromStrap = true, strapOnly = true) }
+        val lines = rows(RunHeartRate.table((watch + pause).sortedBy { it.t }, start, distanceM = null)!!)
+        val pauseLines = lines.filter { it.split(',')[1] == "110" }
+        assertEquals(55, pauseLines.size)
+        assertTrue(pauseLines.joinToString("\n"), pauseLines.all { it.split(',')[2] == "–" })
+    }
 }

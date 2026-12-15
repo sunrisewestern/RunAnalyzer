@@ -8,6 +8,7 @@ import com.healthanalyzer.app.data.StrapRecordingEntity
 import com.polar.androidcommunications.api.ble.model.DisInfo
 import com.polar.sdk.api.PolarBleApi
 import com.polar.sdk.api.PolarBleApiCallback
+import com.polar.sdk.api.PolarBleDisconnectInfo
 import com.polar.sdk.api.PolarBleApiDefaultImpl
 import com.polar.sdk.api.PolarH10OfflineExerciseApi
 import com.polar.sdk.api.model.PolarDeviceInfo
@@ -95,6 +96,9 @@ class PolarH10(context: Context, private val repository: RunRepository) {
 
     /** (strap id, feature) pairs ready on the current connection. */
     private val readyFeatures = MutableStateFlow<Set<Pair<String, PolarBleApi.PolarBleSdkFeature>>>(emptySet())
+
+    /** Straps the SDK has a connection to. */
+    private val connectedIds = MutableStateFlow<Set<String>>(emptySet())
     private val stopCheck = AtomicBoolean(false)
 
     /** The phone copy being recorded, if any. */
@@ -116,9 +120,18 @@ class PolarH10(context: Context, private val repository: RunRepository) {
             readyFeatures.update { it + (identifier to feature) }
         }
 
+        override fun deviceConnected(polarDeviceInfo: PolarDeviceInfo) {
+            connectedIds.update { it + polarDeviceInfo.deviceId }
+        }
+
         override fun deviceDisconnected(polarDeviceInfo: PolarDeviceInfo) {
             readyFeatures.update { ready -> ready.filterNot { it.first == polarDeviceInfo.deviceId }.toSet() }
+            connectedIds.update { it - polarDeviceInfo.deviceId }
         }
+
+        // SDK 9 reports a disconnect through this one too, not always through the one above.
+        override fun deviceDisconnected(polarDeviceInfo: PolarDeviceInfo, info: PolarBleDisconnectInfo) =
+            deviceDisconnected(polarDeviceInfo)
 
         override fun batteryLevelReceived(identifier: String, level: Int) {
             if (identifier == _state.value.deviceId) _state.update { it.copy(batteryPercent = level) }
@@ -147,7 +160,7 @@ class PolarH10(context: Context, private val repository: RunRepository) {
      */
     fun startRecording() = operate("Connecting to the strap…") {
         // A copy left from a run the app didn't see end (killed mid-run): store it before a new one starts.
-        stopPhoneCopy()
+        stopPhoneCopyAndRelease()
         val outcome = connected { deviceId ->
             val status = api.requestRecordingStatus(deviceId)
             if (!status.supported) throw PolarH10Exception("This strap doesn't support internal recording.")
@@ -184,37 +197,69 @@ class PolarH10(context: Context, private val repository: RunRepository) {
 
     /** Stops the strap's recording, downloads it, merges it into the runs it covers and deletes it from the strap. */
     fun stopAndImport() = operate("Connecting to the strap…") {
-        val phoneCopy = stopPhoneCopy()?.let { saved -> "Saved $saved recorded on the phone." }
+        val phoneCopy = stopPhoneCopyAndRelease()?.let { saved -> "Saved $saved recorded on the phone." }
         // The phone copy is already stored and merged; the strap's own recording can be imported later.
         fun withoutStrap(reason: String) =
             "$phoneCopy The strap's own recording wasn't imported ($reason): tap Stop & import again later."
+        val tries = ImportTries()
         val outcome = try {
-            strapImport()
+            // A first connection can fail while the strap is still busy: one tap tries again by itself.
+            withRetries(IMPORT_ATTEMPTS, RETRY_DELAY_MS, onRetry = {
+                progress("Connecting to the strap again…")
+                awaitReleased(settle = true)
+            }) {
+                strapImport(tries)
+            }
         } catch (e: TimeoutCancellationException) {
+            // Stored on a try that lost the strap afterwards: imported all the same.
+            tries.storedText()?.let { stored -> return@operate listOfNotNull(phoneCopy, stored).joinToString(" ") }
             if (phoneCopy == null) throw e
             return@operate withoutStrap("the strap stopped responding")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            tries.storedText()?.let { stored -> return@operate listOfNotNull(phoneCopy, stored).joinToString(" ") }
             if (phoneCopy == null) throw e
             return@operate withoutStrap(e.message ?: e.javaClass.simpleName)
         }
         listOfNotNull(phoneCopy, outcome).joinToString(" ")
     }
 
-    private suspend fun strapImport(): String {
+    /** What a Stop & import learned on an earlier try, so a retry can still date and report the recording. */
+    private class ImportTries {
+        /** The recording's start, from the strap's entry id (gone once it is stopped). */
+        var startMs: Long? = null
+
+        /** When the recording was stopped; noted before asking, in case the strap's answer is lost. */
+        var stoppedAtMs: Long? = null
+
+        /** Minutes stored per recording id, for when it was deleted from the strap but the answer was lost. */
+        val storedMinutes = mutableMapOf<String, Long>()
+
+        /** What an earlier try stored, or null when it stored nothing. */
+        fun storedText(): String? {
+            if (storedMinutes.isEmpty()) return null
+            val minutes = storedMinutes.values.sum()
+            return if (minutes > 0) "Imported $minutes min of heart rate." else "Imported the strap's recording."
+        }
+    }
+
+    /** Stops, downloads and stores the strap's recording; [tries] carries what an earlier try learned. */
+    private suspend fun strapImport(tries: ImportTries): String {
         return connected { deviceId ->
             val status = api.requestRecordingStatus(deviceId)
-            var stoppedAtMs: Long? = null
+            // Before stopping: the entry id (which dates the recording) is gone once it is stopped.
+            startFromId(status.entryId)?.let { tries.startMs = it }
             if (status.ongoing) {
                 progress("Stopping the recording…")
+                tries.stoppedAtMs = System.currentTimeMillis()
                 api.stopRecording(deviceId)
-                stoppedAtMs = System.currentTimeMillis()
+                tries.stoppedAtMs = System.currentTimeMillis()
             }
-            val knownStartMs = startFromId(status.entryId) ?: _state.value.recordingSinceMs
-            val outcome = downloadAll(deviceId, knownStartMs, stoppedAtMs)
+            val knownStartMs = tries.startMs ?: _state.value.recordingSinceMs
+            val outcome = downloadAll(deviceId, knownStartMs, tries.stoppedAtMs) { id, minutes -> tries.storedMinutes[id] = minutes }
             if (!outcome.keptOnStrap) saveRecordingSince(null)
-            outcome.text.ifEmpty { "No recording on the strap." }
+            outcome.text.ifEmpty { tries.storedText() ?: "No recording on the strap." }
         }
     }
 
@@ -273,6 +318,28 @@ class PolarH10(context: Context, private val repository: RunRepository) {
             }
         }
         return true
+    }
+
+    /**
+     * Stops the phone copy (see [stopPhoneCopy]) and waits until its connection to the strap has
+     * closed: connecting again while it closes fails, which made Stop & import need a second tap.
+     */
+    private suspend fun stopPhoneCopyAndRelease(): String? {
+        val wasStreaming = _state.value.phoneStreaming
+        val saved = stopPhoneCopy()
+        awaitReleased(settle = wasStreaming)
+        return saved
+    }
+
+    /**
+     * Waits until the SDK's connection to the strap has closed (at most [RELEASE_TIMEOUT_MS]), then
+     * [RELEASE_SETTLE_MS] more when it was open or [settle] asks for it.
+     */
+    private suspend fun awaitReleased(settle: Boolean) {
+        val deviceId = _state.value.deviceId ?: return
+        val wasConnected = deviceId in connectedIds.value
+        if (wasConnected) withTimeoutOrNull(RELEASE_TIMEOUT_MS) { connectedIds.first { deviceId !in it } }
+        if (wasConnected || settle) delay(RELEASE_SETTLE_MS)
     }
 
     /**
@@ -469,7 +536,12 @@ class PolarH10(context: Context, private val repository: RunRepository) {
      * The strap keeps no start time of its own (the SDK dates entries when they are listed), so a
      * recording that can be dated neither way stays on the strap rather than being stored at the wrong time.
      */
-    private suspend fun downloadAll(deviceId: String, knownStartMs: Long?, stoppedAtMs: Long?): Download {
+    private suspend fun downloadAll(
+        deviceId: String,
+        knownStartMs: Long?,
+        stoppedAtMs: Long?,
+        onStored: (id: String, minutes: Long) -> Unit = { _, _ -> },
+    ): Download {
         val entries = api.listExercises(deviceId).toList()
         if (entries.isEmpty()) return Download("")
         var minutes = 0L
@@ -505,6 +577,7 @@ class PolarH10(context: Context, private val repository: RunRepository) {
                     )
                     runsUpdated += repository.addStrapRecording(recording)
                     minutes += lengthMs / 60_000L
+                    onStored(recording.id, lengthMs / 60_000L)
                 }
                 // No valid reading (strap not worn): nothing worth keeping.
             }
@@ -606,6 +679,16 @@ class PolarH10(context: Context, private val repository: RunRepository) {
         private const val SEARCH_TIMEOUT_MS = 20_000L
         private const val CONNECT_TIMEOUT_MS = 30_000L
         private const val TRANSFER_TIMEOUT_MS = 180_000L
+
+        /** Longest wait for the phone copy's connection to close before connecting again. */
+        private const val RELEASE_TIMEOUT_MS = 8_000L
+
+        /** A pause after it closed, before the strap takes a new connection. */
+        private const val RELEASE_SETTLE_MS = 1_500L
+
+        /** Tries of the strap's part of Stop & import, and the wait between them. */
+        private const val IMPORT_ATTEMPTS = 2
+        private const val RETRY_DELAY_MS = 3_000L
         private const val CHECK_MS = 30_000L
 
         /** Runtime permissions Bluetooth needs on this Android version. */
