@@ -4,6 +4,12 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
   "observability": { "enabled": true },
+  // Lets OAuth sign-in fetch an assistant's published client metadata, and only from public addresses.
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  // OAuth clients, grants and tokens (hashed). Deploying creates this namespace in the user's account.
+  "kv_namespaces": [
+    { "binding": "OAUTH_KV" }
+  ],
   // The Deploy to Cloudflare button creates this database in the user's own account.
   "d1_databases": [
     { "binding": "DB", "database_name": "run-analyzer" }

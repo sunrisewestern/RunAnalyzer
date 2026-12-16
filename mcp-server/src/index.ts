@@ -4,13 +4,21 @@
  *   POST /api/sync   the app uploads run summaries, recovery days and the training plan
  *   GET  /api/status row counts (the app uses them to notice a fresh server)
  *   POST /mcp        Model Context Protocol (Streamable HTTP, JSON responses, stateless)
+ *   /authorize, /oauth/*, /.well-known/*   OAuth sign-in for assistants that can't send a header
  *
- * Every route needs `Authorization: Bearer <ACCESS_TOKEN>`. Tools are read-only.
+ * /api/* needs `Authorization: Bearer <ACCESS_TOKEN>`. /mcp takes either that or an OAuth access
+ * token, which the owner approves on /authorize by entering the ACCESS_TOKEN. Tools are read-only.
  */
+
+import { AuthorizationError, CimdFetchError, OAuthError, OAuthProvider, type ConsentDescription, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 
 export interface Env {
   DB: D1Database;
   ACCESS_TOKEN: string;
+  /** OAuth clients, grants and tokens (stored hashed by the library). */
+  OAUTH_KV: KVNamespace;
+  /** Set by OAuthProvider for its handlers. */
+  OAUTH_PROVIDER: OAuthHelpers;
 }
 
 const SERVER_INFO = { name: "run-analyzer", version: "0.1.0" };
@@ -34,6 +42,8 @@ async function ensureSchema(db: D1Database): Promise<void> {
     // One random id per database: the app sends everything again when it changes (new or wiped database).
     db.prepare("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"),
     db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('instance', ?)").bind(crypto.randomUUID()),
+    // Daily counts of OAuth registrations and sign-in pages (see underDailyLimit).
+    db.prepare("CREATE TABLE IF NOT EXISTS limits (day TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, kind))"),
   ]);
   schemaReady = true;
 }
@@ -46,10 +56,15 @@ function noteSchemaError(error: unknown): void {
 // ---- auth ---- //
 
 async function authorized(request: Request, env: Env): Promise<boolean> {
+  const header = request.headers.get("Authorization") ?? "";
+  return tokenMatches(/^bearer\s+/i.test(header) ? header.replace(/^bearer\s+/i, "") : "", env);
+}
+
+/** Whether [given] is the ACCESS_TOKEN secret. */
+async function tokenMatches(given: string, env: Env): Promise<boolean> {
+  given = given.trim();
   const expected = (env.ACCESS_TOKEN ?? "").trim();
   if (expected.length < 16) return false; // refuse to run with no or a weak token
-  const header = request.headers.get("Authorization") ?? "";
-  const given = /^bearer\s+/i.test(header) ? header.replace(/^bearer\s+/i, "").trim() : "";
   // Compare digests so the comparison takes the same time whatever the input.
   const enc = new TextEncoder();
   const [a, b] = await Promise.all([
@@ -75,7 +90,7 @@ interface SyncBody {
 
 /**
  * Limits per upload, so one request stays below D1's 50 queries per invocation on the free plan.
- * Worst case: schema 6 + runs 8 + recovery 4 + recovery prune 1 + plan 11 + run ids 1 + deletes 10 = 41.
+ * Worst case: schema 7 + runs 8 + recovery 4 + recovery prune 1 + plan 11 + run ids 1 + deletes 10 = 42.
  */
 const MAX_RUNS = 200;
 const MAX_RECOVERY = 200;
@@ -356,36 +371,260 @@ async function handleMcp(request: Request, db: D1Database): Promise<Response> {
   return Response.json(Array.isArray(payload) ? replies : replies[0]);
 }
 
+// ---- OAuth sign-in, for assistants that can't send a header (the Gemini app and others) ---- //
+
+/** The one scope: read the athlete's data through the MCP tools. */
+const SCOPE = "read";
+/** A sign-in lasts 30 days from the assistant's last use of it. */
+const GRANT_SECONDS = 30 * 86_400;
+/**
+ * Anyone can register an app or open a sign-in page, and each writes to KV (1,000 writes a day on
+ * the free plan). These daily caps keep a stranger from using up the budget that refreshes need.
+ */
+const MAX_REGISTRATIONS_PER_DAY = 30;
+const MAX_SIGN_IN_PAGES_PER_DAY = 100;
+
+const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
+
+/** SHA-256 of the ACCESS_TOKEN, kept with each sign-in so changing the token ends them all. */
+async function tokenFingerprint(env: Env): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode((env.ACCESS_TOKEN ?? "").trim()));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Counts one more [kind] today; false once today's count is over [max]. */
+async function underDailyLimit(env: Env, kind: string, max: number): Promise<boolean> {
+  await ensureSchema(env.DB);
+  const today = isoDate(Date.now());
+  const [, counted] = await env.DB.batch<{ count: number }>([
+    env.DB.prepare("DELETE FROM limits WHERE day < ?").bind(today),
+    env.DB.prepare("INSERT INTO limits (day, kind, count) VALUES (?, ?, 1) ON CONFLICT (day, kind) DO UPDATE SET count = count + 1 RETURNING count")
+      .bind(today, kind),
+  ]);
+  return (counted.results[0]?.count ?? 0) <= max;
+}
+
+function page(title: string, body: string, headers = new Headers(), status = 200): Response {
+  headers.set("Content-Type", "text/html; charset=utf-8");
+  headers.set("Cache-Control", "no-store");
+  headers.set("X-Frame-Options", "DENY");
+  // No form-action: Chrome would block the redirect back to the assistant after the form is sent.
+  headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+  headers.set("Referrer-Policy", "no-referrer");
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(title)}</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 30rem; margin: 2rem auto; padding: 0 1rem; color: #1b1b1f; overflow-wrap: anywhere; }
+  h1 { font-size: 1.35rem; line-height: 1.3; }
+  .warn { background: #fff4e5; border-left: 4px solid #e8a33d; padding: .5rem .75rem; }
+  .error { background: #fdecec; border-left: 4px solid #c62828; padding: .5rem .75rem; }
+  input[type=password] { width: 100%; box-sizing: border-box; font: inherit; padding: .5rem; margin-top: .25rem; border: 1px solid #888; border-radius: .4rem; }
+  .hint { color: #5b5b66; font-size: .9rem; margin-top: .25rem; }
+  button { font: inherit; padding: .5rem 1.25rem; margin-right: .5rem; border-radius: .4rem; border: 1px solid #888; background: #fff; }
+  button[value=approve] { background: #1f5fbf; border-color: #1f5fbf; color: #fff; }
+</style></head><body>${body}</body></html>`;
+  return new Response(html, { status, headers });
+}
+
+const problemPage = (message: string, status = 400) =>
+  page("Can't connect", `<h1>Can't connect</h1><p>${escapeHtml(message)}</p><p>Start connecting again from your assistant.</p>`, undefined, status);
+
+function consentPage(details: ConsentDescription, handle: string, query: string, error?: string): string {
+  // The name is the app's own choice: cut a long one so the destination stays in view.
+  const fullName = details.clientName.trim() || details.clientId;
+  const name = escapeHtml(fullName.length > 80 ? `${fullName.slice(0, 80)}…` : fullName);
+  const origin = details.clientDomain
+    ? `Published by <strong>${escapeHtml(details.clientDomain)}</strong>.`
+    : "This app named itself; its name isn't verified.";
+  return `<h1>Let ${name} read your Run Analyzer data?</h1>
+<p>${origin} Access will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
+${details.redirectIsLoopback ? '<p class="warn">This sends access to an app on your computer. Continue only if you just started connecting from it.</p>' : ""}
+<p>It will be able to read your runs and notes, weekly totals, recovery and training plan. It can't change or delete anything.</p>
+${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
+<form method="post" action="/authorize">
+  <input type="hidden" name="handle" value="${escapeHtml(handle)}">
+  <input type="hidden" name="query" value="${escapeHtml(query)}">
+  <label for="token">Access token</label>
+  <input type="password" id="token" name="token" autocomplete="current-password" required autofocus>
+  <p class="hint">The ACCESS_TOKEN you set on this server, the same one the Run Analyzer app uses.</p>
+  <p><button name="decision" value="approve">Allow</button><button name="decision" value="deny" formnovalidate>Deny</button></p>
+</form>`;
+}
+
+/** The consent page for an authorization request (its query string), with a new form handle. */
+async function showConsent(request: Request, env: Env, query: string, error?: string): Promise<Response> {
+  const oauth = env.OAUTH_PROVIDER;
+  const authRequest = await oauth.parseAuthRequest(request);
+  const details = await oauth.describeConsent(authRequest); // first: a failed lookup leaves nothing in KV
+  if (!(await underDailyLimit(env, "sign-in", MAX_SIGN_IN_PAGES_PER_DAY))) {
+    return problemPage("Too many sign-in attempts today. Try again tomorrow.", 429);
+  }
+  const consent = await oauth.beginConsent(authRequest);
+  return page("Connect to Run Analyzer", consentPage(details, consent.handle, query, error), consent.headers, error ? 401 : 200);
+}
+
+async function authorize(request: Request, env: Env): Promise<Response> {
+  const oauth = env.OAUTH_PROVIDER;
+  try {
+    if (request.method === "GET") return await showConsent(request, env, new URL(request.url).search);
+    if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, POST" } });
+
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return problemPage("The form could not be read.");
+    }
+    const handle = String(form.get("handle") ?? "");
+    // Only the Deny button denies: a password manager that submits the form sends no button.
+    if (form.get("decision") === "deny") {
+      const denied = await oauth.denyConsent(request, handle); // its headers carry the redirect
+      return new Response(null, { status: 302, headers: denied.headers });
+    }
+    if (!(await tokenMatches(String(form.get("token") ?? ""), env))) {
+      // Show the form again for the same request, with a new handle. The pause slows guessing.
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const query = String(form.get("query") ?? "");
+      if (!query.startsWith("?")) return problemPage("That access token doesn't match.", 401);
+      const retry = new Request(new URL(`/authorize${query}`, request.url), { method: "GET", headers: request.headers });
+      return await showConsent(retry, env, query, "That access token doesn't match. Enter the ACCESS_TOKEN set on this server.");
+    }
+    // offline_access too, so an assistant that asks for it when refreshing isn't refused.
+    const approved = await oauth.approveConsent(request, handle, { scope: [SCOPE, "offline_access"] });
+    const { redirectTo } = await oauth.completeAuthorization({
+      request: approved.request, // from storage, not from the form
+      userId: "owner",
+      metadata: {},
+      scope: approved.request.scope,
+      props: { via: "oauth", key: await tokenFingerprint(env) },
+    });
+    approved.headers.set("Location", redirectTo);
+    return new Response(null, { status: 302, headers: approved.headers });
+  } catch (error) {
+    if (error instanceof AuthorizationError && error.redirectTo) {
+      return new Response(null, { status: 302, headers: { Location: error.redirectTo, "Cache-Control": "no-store" } });
+    }
+    if (error instanceof AuthorizationError || error instanceof CimdFetchError) {
+      // The client or its redirect address isn't trusted, or the page expired: show it here.
+      return problemPage(error instanceof AuthorizationError ? error.description : "This app could not be verified.");
+    }
+    throw error;
+  }
+}
+
+/**
+ * One provider per address the Worker is reached at (workers.dev, a custom domain), because the
+ * resource URL that tokens are bound to includes it. Only Cloudflare's routes reach the Worker, so
+ * there are few; the cap is a safety net.
+ */
+const providers = new Map<string, OAuthProvider<Env>>();
+
+function oauthProvider(origin: string): OAuthProvider<Env> {
+  let provider = providers.get(origin);
+  if (provider) return provider;
+  if (providers.size >= 8) providers.clear();
+  const resource = `${origin}/mcp`;
+  provider = new OAuthProvider<Env>({
+    apiRoute: "/mcp",
+    apiHandler: { fetch: (request, env, ctx) => serveMcp(request, env, ctx) },
+    defaultHandler: {
+      fetch: (request, env) =>
+        new URL(request.url).pathname === "/authorize" ? authorize(request, env) : Promise.resolve(new Response("Not Found", { status: 404 })),
+    },
+    authorizeEndpoint: "/authorize",
+    tokenEndpoint: "/oauth/token",
+    // Both ways an assistant can introduce itself: registering (the Gemini app) or a metadata URL.
+    clientRegistrationEndpoint: "/oauth/register",
+    clientIdMetadataDocumentEnabled: true,
+    clientIdMetadataDocumentFallback: false, // no KV copy of each app's metadata
+    allowPrivateUseRedirectUris: true, // desktop and phone apps; the consent page shows the address
+    scopesSupported: [SCOPE, "offline_access"],
+    requiredScopes: [SCOPE],
+    resourceMetadata: { resource, resource_name: "Run Analyzer" },
+    refreshTokenTTL: GRANT_SECONDS,
+    refreshTokenIdleTTL: GRANT_SECONDS,
+    // A sign-in made with an earlier ACCESS_TOKEN can't be refreshed: changing the token ends it.
+    tokenExchangeCallback: async ({ props, env }) => {
+      if (props?.via === "oauth" && props.key !== (await tokenFingerprint(env))) {
+        throw new OAuthError("invalid_grant", { description: "The server's access token has changed. Connect again." });
+      }
+    },
+    // The ACCESS_TOKEN itself also works at /mcp, for assistants set up with a header (Claude, Muse, CLIs).
+    resolveExternalToken: async ({ token, env }) => ((await tokenMatches(token, env)) ? { props: { via: "access-token" }, audience: resource } : null),
+  });
+  providers.set(origin, provider);
+  return provider;
+}
+
 // ---- entry point ---- //
 
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const { pathname } = new URL(request.url);
-    if (pathname === "/") return new Response("Run Analyzer MCP server. MCP endpoint: /mcp\n");
-    if (!(await authorized(request, env))) {
-      return Response.json({ error: "unauthorized" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.protocol === "http:" && !LOOPBACK.has(url.hostname)) {
+      // The Android emulator reaches `wrangler dev` on the computer as 10.0.2.2.
+      const emulatorUpload = url.hostname === "10.0.2.2" && url.pathname.startsWith("/api/");
+      if (!emulatorUpload) {
+        if (request.method === "GET" || request.method === "HEAD") {
+          url.protocol = "https:";
+          return Response.redirect(url.toString(), 301);
+        }
+        return Response.json({ error: "Use https" }, { status: 400 });
+      }
     }
-    try {
-      await ensureSchema(env.DB);
-      return await route(request, pathname, env);
-    } catch (e) {
-      noteSchemaError(e);
-      throw e;
+    if (url.pathname === "/") return new Response("Run Analyzer MCP server. MCP endpoint: /mcp\n");
+    // The app's upload routes take only the ACCESS_TOKEN; OAuth tokens are for reading through MCP.
+    if (url.pathname.startsWith("/api/")) return serveApi(request, url.pathname, env);
+    if (url.pathname === "/oauth/register" && request.method === "POST" && !(await underDailyLimit(env, "register", MAX_REGISTRATIONS_PER_DAY))) {
+      return Response.json({ error: "temporarily_unavailable", error_description: "Too many apps registered today." }, { status: 429 });
     }
+    // A copy: OAuthProvider keeps its helpers on env, and env is shared by every request this
+    // instance serves, so helpers made for one address would serve another.
+    return oauthProvider(url.origin).fetch(request, { ...env }, ctx);
   },
 } satisfies ExportedHandler<Env>;
 
-async function route(request: Request, pathname: string, env: Env): Promise<Response> {
-  if (pathname === "/mcp") return handleMcp(request, env.DB);
-  if (pathname === "/api/status" && request.method === "GET") return Response.json(await status(env.DB));
-  if (pathname === "/api/sync" && request.method === "POST") {
-    try {
-      return Response.json(await handleSync((await request.json()) as SyncBody, env.DB));
-    } catch (e) {
-      noteSchemaError(e);
-      const clientError = e instanceof BadRequest || e instanceof SyntaxError;
-      return Response.json({ error: (e as Error).message }, { status: clientError ? 400 : 500 });
-    }
+async function withSchema(env: Env, handle: () => Promise<Response>): Promise<Response> {
+  try {
+    await ensureSchema(env.DB);
+    return await handle();
+  } catch (e) {
+    noteSchemaError(e);
+    throw e;
   }
-  return new Response("Not Found", { status: 404 });
+}
+
+/** /mcp, once OAuthProvider has checked the token. */
+async function serveMcp(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const props = (ctx as ExecutionContext & { props?: { via?: string; key?: string } }).props;
+  if (props?.via === "oauth" && props.key !== (await tokenFingerprint(env))) {
+    // Signed in with an earlier ACCESS_TOKEN.
+    return Response.json(
+      { error: "invalid_token", error_description: "The server's access token has changed. Connect again." },
+      { status: 401, headers: { "WWW-Authenticate": 'Bearer error="invalid_token"' } },
+    );
+  }
+  return withSchema(env, () => handleMcp(request, env.DB));
+}
+
+async function serveApi(request: Request, pathname: string, env: Env): Promise<Response> {
+  if (!(await authorized(request, env))) {
+    return Response.json({ error: "unauthorized" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+  }
+  return withSchema(env, async () => {
+    if (pathname === "/api/status" && request.method === "GET") return Response.json(await status(env.DB));
+    if (pathname === "/api/sync" && request.method === "POST") {
+      try {
+        return Response.json(await handleSync((await request.json()) as SyncBody, env.DB));
+      } catch (e) {
+        noteSchemaError(e);
+        const clientError = e instanceof BadRequest || e instanceof SyntaxError;
+        return Response.json({ error: (e as Error).message }, { status: clientError ? 400 : 500 });
+      }
+    }
+    return new Response("Not Found", { status: 404 });
+  });
 }

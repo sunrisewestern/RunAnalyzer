@@ -26,7 +26,7 @@ An Android app that collects your runs from **Samsung Health** and **Garmin**, s
 - Editable prompt templates with placeholders such as `{{run}}`, `{{recent_runs:28}}`, `{{weekly_summary:12}}`, `{{running_stats:12}}`, `{{dynamics:90}}` and `{{baseline}}`. Built-in prompts: run analysis, 4-week training review, athlete baseline, running shoe rotation, race-day shoe pick.
 - **Athlete baseline**: an AI-written summary of your fitness, saved and reused as context.
 - **Coach chat**: multi-turn chat. For each chat you choose what the coach sees: athlete profile, baseline, recent training, and any saved analyses.
-- **Your data in AI assistants (MCP)**: deploy the free [Run Analyzer MCP server](mcp-server/README.md) to your own Cloudflare account, and Claude, Claude Duet, Meta Muse and other assistants can read your runs, weekly totals, recovery and training plan. The app uploads to it with every sync.
+- **Your data in AI assistants (MCP)**: deploy the free [Run Analyzer MCP server](mcp-server/README.md) to your own Cloudflare account, and Claude, Claude Duet, Meta Muse, Gemini and other assistants can read your runs, weekly totals, recovery and training plan. The app uploads to it with every sync.
 
 **Your data**
 - Backup & restore of **settings (including API keys)** and **data (runs, analyses, chats)** to a file or a **WebDAV** server (Nextcloud, Jianguoyun…), into a `RunAnalyzer` folder created automatically. Backups are AES-256-GCM encrypted with a password (always, for settings).
